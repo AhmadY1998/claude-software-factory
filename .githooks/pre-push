@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Check the exact commit pushed to main or to the base named by the main checkout.
+#
+# Enable once per clone, from the main checkout:
+# git config --local core.hooksPath "$(git rev-parse --show-toplevel)/.githooks"
+set -euo pipefail
+
+zero=0000000000000000000000000000000000000000
+# Use each checkout's own Git metadata, including when push set GIT_DIR.
+git_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r name; do
+  unset "$name"
+done <<< "$git_vars"
+
+publisher_git_dir=$(git rev-parse --path-format=absolute --git-dir)
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+if [[ $publisher_git_dir == "$common_dir" ]]; then
+  repo=$(git rev-parse --show-toplevel)
+else
+  # Linked publishers only need the main HEAD and its committed configuration.
+  repo=$common_dir
+fi
+if ! main_git_dir=$(git -C "$repo" rev-parse --path-format=absolute --git-dir) ||
+   [[ $main_git_dir != "$common_dir" ]]; then
+  echo "pre-push: cannot verify the repository's main checkout." >&2
+  exit 1
+fi
+
+base_branch() {
+  local sha=$1 entry branch
+  entry=$(git -C "$repo" --no-replace-objects ls-tree "$sha" -- factory/config.json) || return 1
+  if [[ -z $entry ]]; then
+    echo main
+    return
+  fi
+  [[ $entry == "100644 blob "* || $entry == "100755 blob "* ]] || return 1
+  branch=$(git -C "$repo" --no-replace-objects show "$sha:factory/config.json" |
+    python3 -c '
+import json, sys
+
+def invalid_constant(value):
+    raise ValueError(value)
+
+def unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate config key")
+    return result
+
+try:
+    branch = json.load(sys.stdin, object_pairs_hook=unique_keys, parse_constant=invalid_constant)["base_branch"]
+    if (not isinstance(branch, str) or not branch or branch == "HEAD" or branch.startswith("-")
+            or any(ord(c) < 32 or c.isspace() for c in branch)):
+        sys.exit(1)
+    print(branch)
+except (ValueError, KeyError, TypeError, RecursionError):
+    sys.exit(1)
+') || return 1
+  git check-ref-format "refs/heads/$branch" || return 1
+  printf '%s\n' "$branch"
+}
+
+if ! trusted_head=$(git -C "$repo" --no-replace-objects rev-parse --verify HEAD) ||
+   ! base=$(base_branch "$trusted_head"); then
+  echo "pre-push: invalid factory/config.json or base_branch in the main checkout's HEAD; push refused." >&2
+  exit 1
+fi
+
+tmp=
+cleanup() {
+  if [[ -n $tmp ]]; then
+    git -C "$repo" worktree remove --force --force "$tmp/tree" >/dev/null 2>&1 || true
+    rm -rf -- "$tmp"
+    tmp=
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+while read -r local_ref local_sha remote_ref _remote_sha; do
+  if [[ $remote_ref == refs/heads/main || $remote_ref == "refs/heads/$base" ]]; then
+    if [[ $publisher_git_dir != "$common_dir" || $local_ref == refs/heads/factory/* ]]; then
+      echo "pre-push: linked worktrees and factory branches cannot push to ${remote_ref#refs/heads/}." >&2
+      exit 1
+    fi
+  else
+    continue
+  fi
+  [[ $local_sha != "$zero" && $remote_ref != refs/heads/factory/* ]] || continue
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/pre-push-XXXXXX")
+  git -C "$repo" --no-replace-objects worktree add --quiet --detach "$tmp/tree" "$local_sha" </dev/null
+  echo "pre-push: running factory/checks.sh on ${local_sha:0:12} before pushing to ${remote_ref#refs/heads/}"
+  if ! (cd "$tmp/tree" && GIT_NO_REPLACE_OBJECTS=1 bash factory/checks.sh </dev/null) >"$tmp/checks.log" 2>&1; then
+    tail -40 "$tmp/checks.log" >&2
+    echo "pre-push: factory/checks.sh failed on ${local_sha:0:12}; push to ${remote_ref#refs/heads/} refused." >&2
+    exit 1
+  fi
+  cleanup
+  echo "pre-push: checks passed"
+done

@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Print absolute paths to registered skills and stage packs."""
+
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+import _packs
+from _pocock import SKILLS, paths as pocock_paths
+from _state import Refused, cli, json_load
+
+USAGE = "usage: skill-path <skill>|<namespace>:<excerpt>|pack <job> <stage>|--check|--check-excerpts"
+
+
+def print_pack(job, stage):
+    _packs.stage_cap(_packs.config(), stage)
+    result = subprocess.run([str(_packs.ROOT / "bin/job"), "type", job],
+                            capture_output=True, text=True)
+    if result.returncode:
+        sys.stderr.write(result.stderr)
+        sys.exit(1)
+    for _, path in _packs.select(json_load(result.stdout), stage):
+        print(path)
+
+
+def main(args):
+    if len(args) == 3 and args[0] == "pack":
+        print_pack(*args[1:])
+        return
+    if len(args) != 1:
+        raise Refused(USAGE)
+    name = args[0]
+    if name == "--check":
+        pocock_paths(SKILLS, check=True)
+    elif name in SKILLS:
+        print(pocock_paths([name])[0])
+    elif name == "--check-excerpts":
+        problems = _packs.check()
+        if problems:
+            for problem in problems:
+                print(f"skill-path: {problem}", file=sys.stderr)
+            sys.exit(1)
+    elif ":" in name or ".." in name.split("/"):
+        print(_packs.resolve(name))
+    else:
+        raise Refused(USAGE)
+
+
+if __name__ == "__main__":
+    cli("skill-path", main)

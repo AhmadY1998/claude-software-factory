@@ -1,0 +1,211 @@
+{
+  "max_rounds": 3,
+  "intake_debate": {
+    "challenger": { "model": "gpt-6.2-astra", "effort": "medium" },
+    "max_exchanges": 3,
+    "timeout_s": 540
+  },
+  "batch_review": {
+    "reviewer": { "model": "gpt-6.2-sol", "effort": "medium" },
+    "timeout_s": 540,
+    "max_rounds": 3
+  },
+  "base_branch": "main",
+  "merge_method": "merge",
+  "merge_checks": { "limit_s": 600, "poll_s": 15, "progress_s": 60, "resyncs": 2 },
+  "owner_lock": { "step_timeout_s": 120 },
+  "red_team": { "subscription": "claude", "model": "claude-opus-4-8", "limit_s": 1200, "start_s": 180 },
+  "models": {
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5"
+  },
+  "labels": {
+    "queue": "factory",
+    "needs_info": "factory:needs-info",
+    "needs_human": "factory:needs-human"
+  },
+  "subscriptions": {
+    "claude": { "slots": 2, "reviewer": "opus",
+                "builders": { "haiku": ["low", "medium", "high", "xhigh"], "sonnet": ["low", "medium", "high", "xhigh"], "opus": ["low", "medium", "high", "xhigh"] } },
+    "codex":  { "slots": 2, "reviewer": "gpt-6.2-astra",
+                "builders": { "gpt-6.2-sol": ["low", "medium", "high", "xhigh"], "gpt-6.2-astra": ["low", "medium", "high", "xhigh"] } }
+  },
+  "efforts": ["low", "medium", "high", "xhigh"],
+  "default_builders": {
+    "trivial": { "claude": ["haiku", "medium"],  "codex": ["gpt-6.2-sol", "low"] },
+    "small":   { "claude": ["sonnet", "medium"], "codex": ["gpt-6.2-sol", "medium"] },
+    "medium":  { "claude": ["sonnet", "high"],   "codex": ["gpt-6.2-astra", "medium"] },
+    "large":   { "claude": ["opus", "high"],     "codex": ["gpt-6.2-astra", "high"] }
+  },
+  "review_effort": { "low": "medium", "medium": "medium", "high": "high" },
+  "surface_reviewers": {
+    "ui": { "ux": "sonnet", "ui": "sonnet" }
+  },
+  "job_type": {
+    "task_kinds": ["feature", "bug-fix", "migration", "refactor", "dependency-config"],
+    "stacks": ["python", "django", "fastapi", "node", "react", "nextjs", "vue", "vite", "nuxt",
+               "nestjs", "postgres", "prisma", "celery", "redis"],
+    "changes": ["task-publication", "locale-strings", "model-to-tools"]
+  },
+  "skill_packs": {
+    "caps": {
+      "intake": 40,
+      "builder": 200,
+      "reviewer-code": 80,
+      "reviewer-security": 80,
+      "reviewer-ui": 80,
+      "reviewer-ux": 80,
+      "approver": 40,
+      "retro": 40
+    }
+  },
+  "codex_timeout_s": 3600,
+  "codex_home": {
+    "disabled_features": ["apps", "plugins", "remote_plugin", "plugin_sharing", "browser_use",
+                          "browser_use_external", "browser_use_full_cdp_access", "browser_annotation_api",
+                          "computer_use", "in_app_browser", "in_app_local_automation",
+                          "skill_mcp_dependency_install"],
+    "inventory_timeout_s": 30
+  },
+  "codex_stop": { "grace_s": 10, "poll_s": 0.5, "tries": 20 },
+  "standards": {
+    "owasp": {
+      "cheatsheets": {
+        "repo": "https://github.com/OWASP/CheatSheetSeries.git",
+        "commit": "05861f28ed88269db390afeb67486abc0adfc076",
+        "path": "cheatsheets"
+      },
+      "asvs": {
+        "repo": "https://github.com/OWASP/ASVS.git",
+        "commit": "5cf9b032440be53ce345ab3c130fda46ba1ce7a2",
+        "path": "5.0/en"
+      }
+    },
+    "surfaces": {
+      "security": {
+        "sheets": [
+          "Authentication_Cheat_Sheet.md",
+          "Authorization_Cheat_Sheet.md",
+          "Insecure_Direct_Object_Reference_Prevention_Cheat_Sheet.md",
+          "Multi_Tenant_Security_Cheat_Sheet.md",
+          "Session_Management_Cheat_Sheet.md",
+          "Input_Validation_Cheat_Sheet.md",
+          "SQL_Injection_Prevention_Cheat_Sheet.md",
+          "Password_Storage_Cheat_Sheet.md",
+          "Secrets_Management_Cheat_Sheet.md",
+          "Logging_Cheat_Sheet.md",
+          "Error_Handling_Cheat_Sheet.md",
+          "Mass_Assignment_Cheat_Sheet.md",
+          "File_Upload_Cheat_Sheet.md",
+          "Vulnerable_Dependency_Management_Cheat_Sheet.md"
+        ],
+        "asvs": [
+          "0x10-V1-Encoding-and-Sanitization.md",
+          "0x11-V2-Validation-and-Business-Logic.md",
+          "0x13-V4-API-and-Web-Service.md",
+          "0x14-V5-File-Handling.md",
+          "0x15-V6-Authentication.md",
+          "0x16-V7-Session-Management.md",
+          "0x17-V8-Authorization.md",
+          "0x23-V14-Data-Protection.md",
+          "0x25-V16-Security-Logging-and-Error-Handling.md"
+        ]
+      },
+      "ui": {
+        "sheets": [
+          "Cross_Site_Scripting_Prevention_Cheat_Sheet.md",
+          "DOM_based_XSS_Prevention_Cheat_Sheet.md",
+          "Content_Security_Policy_Cheat_Sheet.md",
+          "Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.md"
+        ],
+        "asvs": ["0x12-V3-Web-Frontend-Security.md"]
+      },
+      "access": {
+        "sheets": [
+          "Authentication_Cheat_Sheet.md",
+          "Authorization_Cheat_Sheet.md",
+          "Insecure_Direct_Object_Reference_Prevention_Cheat_Sheet.md",
+          "Multi_Tenant_Security_Cheat_Sheet.md",
+          "Session_Management_Cheat_Sheet.md"
+        ],
+        "asvs": [
+          "0x15-V6-Authentication.md",
+          "0x16-V7-Session-Management.md",
+          "0x17-V8-Authorization.md"
+        ]
+      }
+    },
+    "pr_size_lines": 400
+  },
+  "ui_ux_pro_max": {
+    "repo": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill.git",
+    "commit": "10c940056cce709c05df020b40e7113d62b3a30e",
+    "root": "src/ui-ux-pro-max",
+    "min_python": "3.10",
+    "files": {
+      "data/app-interface.csv": "331e7cf2c0b222d80c566c5f255c63cb339f65bfd02e471a720f28e4864a9f08",
+      "data/charts.csv": "80045f5793cbeca3b1373831851c992444a38967960cbba900c1472f1420e978",
+      "data/colors.csv": "f14cc97bc4c3527e6181b2ec3231704271249ca4ad56dcaa9bf562ab795a3dd7",
+      "data/google-fonts.csv": "1c8c3b2ea1faf6a1012da463756def8b3889db33f2226f0343bb4daa80307d03",
+      "data/icons.csv": "50816c6012030178195a16ee481ebf58b47bd985d70e8ec58886cc83f6eddafc",
+      "data/landing.csv": "9a2edd3bb676c2a58f00ade7a062e285222d4297bfd847c8d5b056f0dbbf52d0",
+      "data/motion.csv": "f3fde3b915b2d9eeb7aed034ca728fc0a9cf497421b28ded07154dea69e66933",
+      "data/products.csv": "2b78d254f0fe0cc137ee811df280215c257868df24d2041264624d01f747f511",
+      "data/react-performance.csv": "3d925802539abac5afeb63ae8aa1960b7229ad271b3a47caed40ab2d97ad0734",
+      "data/stacks/angular.csv": "704be83f2bad30c7e6de01afb113ffa01e0c458762f48b7102f31ba2367b5553",
+      "data/stacks/astro.csv": "2c2f55fadaafc05e04cc321c8194a1a28b656e6757fe2ba316f41b16428299c6",
+      "data/stacks/avalonia.csv": "442fca14675a020683473e7e49f08abb27b9df0765c80efe54aef61f1a4ac258",
+      "data/stacks/flutter.csv": "64dba0ac17349f28bce517a0f5f48c54d9ed2e487ec0c0258303463b382f41a0",
+      "data/stacks/html-tailwind.csv": "d05a581d20af57b8ca0104a6d31d90a07c437d500662a96c3029fc2f9a4678ee",
+      "data/stacks/javafx.csv": "2e819b8d5abdd23ad4dae0991650fdb57af497aabd68b37463aa9c442944c869",
+      "data/stacks/jetpack-compose.csv": "699de218b286948eaec7d15767b6e1350ee299167e49bf476d82e3ff58724e0a",
+      "data/stacks/laravel.csv": "854ea4daa5fc61292d22235ad33b49ba3fe22423c3de8d3cb03758ffed3b59f9",
+      "data/stacks/nextjs.csv": "ecd2c27b2ea0127d203ae726060efcdd7335b5e83f96b99e4f3befbbfeebd5a4",
+      "data/stacks/nuxt-ui.csv": "9c0179d559abe39ad63b958b54cb29c82be1dd20706430476096ea8967bfa328",
+      "data/stacks/nuxtjs.csv": "3d9b54ed2d151bd9c86e9e5609b8a6f88a00c4c52fa601a30af96c49b2c4d176",
+      "data/stacks/pyside6-qss.csv": "95c9f067dc6b250ea0b0eb6175ec41fc1e366524d6971202a4b71267518ea238",
+      "data/stacks/react-native.csv": "ba31dd9c0c04da6bc02a74448bf121f9c0728ae5ba3b4d47b487778b0a1135b5",
+      "data/stacks/react.csv": "4dd176a9787e5c6306b5df94158d75955adcdc6edab41ce5286641a5842303c1",
+      "data/stacks/shadcn.csv": "e56cfde5b74907836ac3582a4779d5b7f3d206a702ab81b8669a1b668c3eeb51",
+      "data/stacks/svelte.csv": "f6e379ba802941ba26b01d4ffbe3cd39120f2587659a1d93851c707f66bc13db",
+      "data/stacks/swiftui.csv": "bdd9231ff3ad658f4e7c063e1eb49df2fd09ac8d90631a86df899b39833b9623",
+      "data/stacks/threejs.csv": "155d583b9c64da0df4b6c6cb060c02eab222505e0734d6353da02c9e2b5d982b",
+      "data/stacks/uno.csv": "a0474363e4225b5367214d5675fd3e075f137026f9500f0d04357882ef4f6d48",
+      "data/stacks/uwp.csv": "c409f08c1fbba1f1029f1acaa554e7b4471cc85517a5751c9f2e62465badcd5c",
+      "data/stacks/vue.csv": "b655f1ebb9dff2652d15981f31b1784c8a6d4759efd2815a14f3088257569f95",
+      "data/stacks/winui.csv": "e676dc1c13ee6c205c40b0746f1335150a346c7a49a0616d2545bc3d2c930c85",
+      "data/stacks/wpf.csv": "9781a9950b20333637b30a02e498b7efca21b618a3eeb8665836f3ac6e974da7",
+      "data/styles.csv": "a9b6cadbd1cb9e7cb8398a3b445e0691d01e42ed5e5efa60a5d0c08c99c8100d",
+      "data/typography.csv": "321fc446e89024488ebae96dda93efc4d2307bd8bddb240857ad51364f6782c8",
+      "data/ui-reasoning.csv": "60b8b1a0fc426d65c8d536fbd348e89e6c6484ab9cb54ddbcfe85b4339d960f9",
+      "data/ux-guidelines.csv": "03b89ae5e237ab2f23a2e9a7ecebd5d70e42776341d0d7eb7302393fbd79c26a",
+      "scripts/core.py": "4da8d3c084fc03326ed9eb5e29b5e83e7ef01666527b320596f5c857f7c479df",
+      "scripts/design_system.py": "7142bbc9392489ec6ab3b50ba88f20daef6c46ad83f475688f5fad7f397489ac",
+      "scripts/preview.py": "da5cd285784563fc081bdf4d225c8e2e774cf1b2cfa98591d967b62656916256",
+      "scripts/reasoning_contract.py": "b8bac1af82aa280d3e06f00aabaeac4337e632996b07fed874e2b6ee6e9c5913",
+      "scripts/search.py": "c1ba6faba36f705f0c52893e0456a394e38128bc9c09aa5089fa747a3384e09a"
+    }
+  },
+  "protected_paths": [
+    "factory/bin/**",
+    "factory/checks.sh",
+    "factory/config.json",
+    "factory/owner-policy.json",
+    "factory/standards/**",
+    ".github/workflows/**",
+    "docs/project.json"
+  ],
+  "ports": { "base": 5100, "step": 10 },
+  "prices_usd_per_mtok": {
+    "claude-fable-5-1":  { "input": 10.0, "output": 50.0, "cache_write_5m": 12.5, "cache_write_1h": 20.0, "cache_read": 0.25 },
+    "claude-fable-5-2":  { "input": 8.0,  "output": 40.0, "cache_write_5m": 10.0, "cache_write_1h": 16.0, "cache_read": 0.20 },
+    "claude-opus-5-5":   { "input": 4.0,  "output": 20.0, "cache_write_5m": 5.0,  "cache_write_1h": 8.0,  "cache_read": 0.20 },
+    "claude-opus-4-8":   { "input": 5.0,  "output": 25.0, "cache_write_5m": 6.25, "cache_write_1h": 10.0, "cache_read": 0.50 },
+    "claude-sonnet-5-5": { "input": 2.0,  "output": 10.0, "cache_write_5m": 2.5,  "cache_write_1h": 4.0,  "cache_read": 0.10 },
+    "claude-haiku-5-5":  { "input": 0.10, "output": 0.50, "cache_write_5m": 0.125, "cache_write_1h": 0.20, "cache_read": 0.01,
+                           "over_100k": { "input": 0.50, "output": 2.50, "cache_write_5m": 0.625, "cache_write_1h": 1.0, "cache_read": 0.05 } },
+    "gpt-6.2-astra":     { "input": 8.0, "cache_read": 0.40, "output": 40.0 },
+    "gpt-6.2-sol":       { "input": 2.0, "cache_read": 0.10, "output": 10.0 }
+  }
+}

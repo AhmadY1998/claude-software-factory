@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""Track a factory run's job membership and finalize its retrospective.
+
+Usage:
+  run begin all|ISSUE
+  run touch R ISSUE
+  run seal R
+  run finish R
+  run take R --generation N [--to SESSION] [--owner-confirmed DIGEST]
+  run release-claim NONCE [--owner-confirmed DIGEST]
+  run status
+"""
+
+import json
+import math
+import os
+import re
+import sys
+import uuid
+from collections import defaultdict
+from decimal import Decimal
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+import _excerpts
+import _owner
+from _state import BadInput, Refused, UUID4, cli, open_factory
+
+FACTORY = Path(__file__).resolve().parents[1]
+JOB_ID = re.compile(r"[0-9]{3,}-[a-z0-9-]+")
+ISSUE_HEADER = re.compile(r"# Issue #([1-9][0-9]*)(?::|$)")
+OUTCOMES = {"merged", "rejected", "needs-info", "needs-human", "awaiting-merge"}
+TERMINAL = {"merged", "rejected"}
+
+
+def issue_number(text):
+    if not re.fullmatch(r"[0-9]+", text):
+        raise BadInput("expected a positive issue number")
+    try:
+        number = int(text)
+    except ValueError:
+        raise BadInput("invalid issue number") from None
+    if number < 1:
+        raise BadInput("expected a positive issue number")
+    return number
+
+
+def valid_issue(number):
+    return type(number) is int and number > 0
+
+
+def valid_scope(scope):
+    return isinstance(scope, str) and (scope == "all" or re.fullmatch(r"[1-9][0-9]*", scope))
+
+
+def issue_from_header(directory):
+    # job create writes issue.md before job.json. Its first line identifies
+    # the issue even when the manifest cannot be read.
+    try:
+        with directory.open_file("issue.md", os.O_RDONLY, "r") as issue:
+            match = ISSUE_HEADER.match(issue.readline())
+    except (OSError, UnicodeError, Refused):
+        return None
+    return match[1] if match else None
+
+
+def job_records(factory, selected=()):
+    if factory.mode("jobs") is None:
+        return
+    selected = {str(issue) for issue in selected}
+    with factory.open_dir("jobs") as jobs:
+        for job_id in jobs.names():
+            if not JOB_ID.fullmatch(job_id):
+                continue
+            with jobs.open_dir(job_id) as directory:
+                if directory.mode("job.json") is None:
+                    continue
+                try:
+                    job = directory.read_json("job.json")
+                except (OSError, ValueError, Refused):
+                    job = None
+                if not isinstance(job, dict) or not valid_issue(job.get("issue")):
+                    if selected:
+                        issue = issue_from_header(directory)
+                        if issue in selected:
+                            raise Refused(f"cannot read {job_id}/job.json for selected issue #{issue}")
+                    continue
+            yield job_id, job
+
+
+def valid_stage(stage):
+    return isinstance(stage, str) and bool(stage.strip())
+
+
+def valid_cost(amount):
+    return amount is None or type(amount) is int or (type(amount) is float and math.isfinite(amount))
+
+
+def valid_blockers(issues):
+    return isinstance(issues, list) and bool(issues) and all(valid_issue(issue) for issue in issues)
+
+
+def valid_parked(row, selected):
+    if not isinstance(row, dict) or row.keys() != {
+            "issue", "blocked_by", "reason", "cost_usd", "lower_bound", "attributed_usd"}:
+        return False
+    cost, attributed = row["cost_usd"], row["attributed_usd"]
+    return (valid_issue(row["issue"]) and row["issue"] in selected
+            and valid_blockers(row["blocked_by"]) and valid_stage(row["reason"])
+            and valid_cost(cost) and valid_cost(attributed)
+            and row["lower_bound"] is (cost is None) and (attributed is None) == (cost is None))
+
+
+def load_run(folder, run_id):
+    state = folder.read_json("run.json")
+    if (not isinstance(state, dict)
+            or state.keys() - {"owner", "outcomes", "parked", "spend"}
+            != {"id", "scope", "status", "issues", "baseline", "jobs"}
+            or state["id"] != run_id or not valid_scope(state["scope"])
+            or state["status"] not in ("active", "retro", "done")):
+        raise Refused(f"invalid run.json for {run_id}")
+    issues, baseline, jobs = state["issues"], state["baseline"], state["jobs"]
+    if (not isinstance(issues, list) or not all(valid_issue(issue) for issue in issues)
+            or issues != sorted(set(issues))
+            or (state["scope"] != "all" and any(str(issue) != state["scope"] for issue in issues))
+            or not isinstance(baseline, dict)
+            or not all(JOB_ID.fullmatch(job) and valid_stage(stage)
+                       for job, stage in baseline.items())
+            or not isinstance(jobs, list)
+            or not all(isinstance(job, str) and JOB_ID.fullmatch(job) for job in jobs)
+            or jobs != sorted(set(jobs))
+            or (state["status"] == "active" and (jobs or "parked" in state or "spend" in state))):
+        raise Refused(f"invalid membership in run.json for {run_id}")
+    parked = state.get("parked", {})
+    if (not isinstance(parked, dict) or parked.keys() & set(jobs)
+            or not all(JOB_ID.fullmatch(job) and valid_parked(row, issues)
+                       for job, row in parked.items())
+            or (state["status"] == "retro" and not (jobs or parked))):
+        raise Refused(f"invalid membership in run.json for {run_id}")
+    if "outcomes" in state:
+        outcomes = state["outcomes"]
+        if (not isinstance(outcomes, dict) or outcomes.keys() != set(jobs)
+                or not all(isinstance(stage, str) and stage in OUTCOMES for stage in outcomes.values())):
+            raise Refused(f"invalid outcomes in run.json for {run_id}")
+    if "spend" in state:
+        spend = state["spend"]
+        if (not isinstance(spend, dict) or spend.keys() != set(jobs) or "outcomes" not in state
+                or not all(valid_cost(amount) for amount in spend.values())):
+            raise Refused(f"invalid spend in run.json for {run_id}")
+    return state
+
+
+def run_states(runs):
+    for run_id in runs.names():
+        if UUID4.fullmatch(run_id):
+            with runs.open_dir(run_id) as folder:
+                state = load_run(folder, run_id)
+            yield state
+
+
+def begin(factory, runs, scope, states, owner):
+    session = _owner.require_session(owner if states else None)
+    unfinished = []
+    other_active = None
+    for state in run_states(runs):
+        if state["scope"] == scope and state["status"] != "done":
+            unfinished.append(state)
+        elif state["status"] == "active":
+            other_active = state
+    if len(unfinished) > 1:
+        raise Refused(f"multiple unfinished runs exist for scope {scope}")
+    if unfinished:
+        print(unfinished[0]["id"])
+        return
+    if other_active:
+        raise Refused(f"run {other_active['id']} for scope {other_active['scope']} is active")
+    baseline = {job_id: job["stage"] for job_id, job in job_records(factory)
+                if job.get("id") == job_id and valid_stage(job.get("stage"))}
+    run_id = uuid.uuid4().hex
+    previous_owner = owner
+    if not states:
+        if not owner:
+            owner = _owner.new_owner(session, _owner.caller(), 1)
+        elif owner["session"] != session:
+            _owner.job_paths(FACTORY, owner)
+            owner = _owner.new_owner(session, _owner.caller(), _owner.generation(owner) + 1)
+        elif (identity := _owner.resumed_identity(owner)) is not None:
+            _owner.stop_check(FACTORY, owner, automatic=True)
+            owner = _owner.new_owner(session, identity, _owner.generation(owner) + 1)
+    with _owner.update_claim(owner, [run_id]):
+        if owner != previous_owner:
+            _owner.set_owner(runs, states, owner)
+        runs.create_record("run.json", {"id": run_id, "scope": scope, "status": "active",
+                                        "issues": [], "baseline": baseline, "jobs": [],
+                                        "owner": owner})
+    print(run_id)
+
+
+def touch(folder, state, issue):
+    if state["scope"] not in ("all", str(issue)):
+        raise Refused(f"issue #{issue} is outside this run's scope")
+    if issue in state["issues"]:
+        return
+    if state["status"] != "active":
+        raise Refused("run membership is already sealed")
+    state["issues"] = sorted([*state["issues"], issue])
+    folder.write_json("run.json", state)
+
+
+def attributed_spend(runs, costs):
+    # Seal holds the run lock across the history read and the new snapshot.
+    # Use decimal arithmetic so cent-valued estimates do not leave residuals.
+    prior = defaultdict(Decimal)
+    if any(amount is not None for amount in costs.values()):
+        for state in run_states(runs):
+            for job_id, amount in state.get("spend", {}).items():
+                if job_id in costs and amount is not None:
+                    prior[job_id] += Decimal(str(amount))
+            for job_id, row in state.get("parked", {}).items():
+                amount = row["attributed_usd"]
+                if job_id in costs and amount is not None:
+                    prior[job_id] += Decimal(str(amount))
+    return {job_id: (None if amount is None else float(Decimal(str(amount)) - prior[job_id]))
+            for job_id, amount in costs.items()}
+
+
+def snapshot_excerpts(factory, folder, members):
+    jobs = {}
+    try:
+        with factory.open_dir("jobs") as directory:
+            for job_id in sorted(members):
+                try:
+                    with directory.open_dir(job_id) as job:
+                        dispatches = _excerpts.read(job)
+                    jobs[job_id] = {"record": "none"} if dispatches is None else {"dispatches": dispatches}
+                except (OSError, ValueError, Refused):
+                    jobs[job_id] = {"record": "invalid"}
+        folder.write_json("excerpts.json", dict(version=1, jobs=jobs, summary=_excerpts.summarize(jobs)))
+    except (OSError, ValueError, Refused) as error:
+        print(f"run: excerpt record: {' '.join(str(error).splitlines())}", file=sys.stderr)
+
+
+def seal(factory, runs, folder, state):
+    if state["status"] != "active":
+        _owner.release_inactive(runs)
+        print("DONE" if state["status"] == "done" else f"RETRO {state['id']}")
+        return
+    selected = set(state["issues"])
+    outcomes = {}
+    parked = {}
+    costs = {}
+    running = []
+    for job_id, job in job_records(factory, selected):
+        if state["scope"] not in ("all", str(job["issue"])):
+            continue
+        stage = job.get("stage")
+        initial = state["baseline"].get(job_id)
+        reconciled = initial is not None and initial not in TERMINAL and stage == "merged"
+        if job["issue"] not in selected and not reconciled:
+            continue
+        if job.get("id") != job_id or not valid_stage(stage):
+            raise Refused(f"invalid {job_id}/job.json")
+        if stage == "intake":
+            builder = ((job.get("agents") or {}).get("builder") or {})
+            blockers = builder.get("overlaps")
+            if builder.get("waiting") and valid_blockers(blockers):
+                parked[job_id] = {"issue": job["issue"], "blocked_by": blockers,
+                                  "reason": "overlaps " + ", ".join(f"#{n}" for n in blockers)}
+        if stage in OUTCOMES:
+            outcomes[job_id] = stage
+        elif job_id not in parked:
+            running.append(job_id)
+            continue
+        cost = job.get("cost_usd")
+        if not valid_cost(cost):
+            raise Refused(f"invalid cost_usd in {job_id}/job.json")
+        costs[job_id] = cost
+    if running:
+        raise Refused(f"selected jobs are still running: {', '.join(sorted(running))}")
+
+    state["jobs"] = sorted(outcomes)
+    state["outcomes"] = outcomes
+    if outcomes or parked:
+        attributed = attributed_spend(runs, costs)
+        for job_id, row in parked.items():
+            cost = costs[job_id]
+            row.update(cost_usd=cost, lower_bound=cost is None, attributed_usd=attributed[job_id])
+        state.update(status="retro", parked=parked, spend={job: attributed[job] for job in outcomes})
+        snapshot_excerpts(factory, folder, costs)
+    else:
+        state["status"] = "done"
+    folder.write_json("run.json", state)
+    _owner.release_inactive(runs)
+    print(f"RETRO {state['id']}" if state["status"] == "retro" else "EMPTY")
+
+
+def require_report(folder, name, run_id):
+    lines = folder.read(name).splitlines()
+    while lines and not lines[-1]:
+        lines.pop()
+    marker = f"<!-- complete:{run_id} -->"
+    if not lines or lines[-1] != marker or not any(line.strip() for line in lines[:-1]):
+        raise Refused(f"{name} must end with a standalone {marker} after the report")
+
+
+def finish(folder, state):
+    run_id = state["id"]
+    final = "retro.md"
+    staged = "retro.pending.md"
+    if state["status"] == "active" or not (state["jobs"] or state.get("parked")):
+        raise Refused(f"run {run_id} has no sealed retrospective to finish")
+    if state["status"] == "done" or folder.mode(final) is not None:
+        require_report(folder, final, run_id)
+    else:
+        if state["status"] == "retro" and folder.mode(staged) is None:
+            raise Refused(f"run {run_id}: the retrospective is not written yet; run the retro first, then run finish")
+        require_report(folder, staged, run_id)
+        folder.replace(staged, final)
+    if state["status"] != "done":
+        state["status"] = "done"
+        folder.write_json("run.json", state)
+    print(FACTORY / "runs" / run_id / final)
+
+
+def take(runs, states, owner, run_id, number, confirmed, target):
+    if run_id not in states:
+        raise Refused(f"run {run_id} is not unfinished")
+    if number != _owner.generation(owner):
+        raise Refused(f"run {run_id} changed since you looked; it belongs to {_owner.describe(owner)}")
+    if target is None:
+        try:
+            session = _owner.require_session(owner)
+        except Refused as exc:
+            raise Refused(f"{exc}. Stop and ask the owner: run take {run_id} "
+                          f"--generation {number} --to <session ID>") from None
+    else:
+        session = target
+    _owner.stop_check(FACTORY, owner, confirmed, target=target, run_id=run_id)
+    if target is None:
+        identity = _owner.caller()
+    else:
+        # This PID exits when take returns, allowing the next command to bind.
+        pid = os.getpid()
+        info = _owner.process(pid)
+        if not info:
+            raise Refused(f"cannot verify process identity for pid {pid}")
+        identity = pid, info[1], "handoff"
+    owner = _owner.new_owner(session, identity, number + 1)
+    with _owner.update_claim(owner, _owner.active_ids(states)):
+        _owner.set_owner(runs, states, owner)
+    handoff = f" handed to {target}" if target is not None else ""
+    print(f"run {run_id} generation {owner['generation']}{handoff}")
+
+
+def caller_status(owner):
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+    caller = {"session": session, "owns": False}
+    if owner and session == owner["session"]:
+        if owner["pid_kind"] == "handoff":
+            caller["handoff_to_caller"] = True
+        else:
+            try:
+                caller["owns"] = _owner.resumed_identity(owner) is None
+            except (OSError, ValueError, Refused):
+                pass  # An unreadable process identity does not establish ownership.
+    return caller
+
+
+def run_classification(owner, claim):
+    owner_alive, rows, unsettled_jobs, scan_error = _owner.stop_evidence(FACTORY, owner)
+    evidence = {"owner_alive": owner_alive}
+    claim_blocked = claim is not None and not claim["this_project"]
+    if claim_blocked:
+        evidence["claim_blocked"] = claim["root"]
+    if owner_alive:
+        evidence.update(pid=owner["pid"], pid_kind=owner["pid_kind"])
+        return "working", evidence
+
+    evidence.update(processes=[{"pid": pid, "name": name} for pid, _, name in rows],
+                    unsettled_codex=unsettled_jobs)
+    if scan_error is not None:
+        evidence["scan_failed"] = str(scan_error)
+    pid_kind = owner["pid_kind"] if owner else "legacy"
+    if pid_kind != "claude":
+        evidence["needs_confirmation"] = pid_kind
+    if claim_blocked or rows or unsettled_jobs or scan_error is not None or pid_kind != "claude":
+        return "stop-unconfirmed", evidence
+    return "ready", evidence
+
+
+def status():
+    owner = None
+    rows = []
+    fields = ("id", "scope", "status", "issues", "jobs", "outcomes", "parked")
+    with open_factory(FACTORY) as factory:
+        if factory.mode("runs") is not None:
+            with factory.open_dir("runs") as runs:
+                owner = _owner.read_owner(runs)
+                for state in run_states(runs):
+                    rows.append({key: state[key] for key in fields if key in state})
+    claim = _owner.claim_status()
+    classification, evidence = None, {}
+    if any(row["status"] != "done" for row in rows):
+        classification, evidence = run_classification(owner, claim)
+    for row in rows:
+        if row["status"] == "done":
+            row.update(classification=None, evidence={})
+        else:
+            row.update(classification=classification, evidence=evidence)
+    print(json.dumps({"owner": owner, "caller": caller_status(owner), "claim": claim, "runs": rows}))
+
+
+def take_options(args):
+    if len(args) % 2:
+        raise BadInput(__doc__.strip())
+    options = {}
+    for flag, value in zip(args[::2], args[1::2]):
+        if flag not in ("--to", "--owner-confirmed") or flag in options or value.startswith("--"):
+            raise BadInput(__doc__.strip())
+        if flag == "--to" and not _owner.TAKE_SESSION.fullmatch(value):
+            raise BadInput("expected a session ID matching " + _owner.TAKE_SESSION.pattern)
+        options[flag] = value
+    return options
+
+
+def main(argv):
+    if argv == ["status"]:
+        status()
+        return
+    confirmed = None
+    target = None
+    if argv and argv[0] == "take":
+        options = take_options(argv[4:])
+        target, confirmed = options.get("--to"), options.get("--owner-confirmed")
+        argv = argv[:4]
+    elif argv and argv[0] == "release-claim" and argv[-2:-1] == ["--owner-confirmed"]:
+        confirmed = argv[-1]
+        argv = argv[:-2]
+    if len(argv) == 2 and argv[0] == "release-claim":
+        _owner.release_claim(argv[1], confirmed)
+        return
+    arity = {"begin": 1, "touch": 2, "seal": 1, "finish": 1, "take": 3}
+    if not argv or arity.get(argv[0]) != len(argv) - 1:
+        raise BadInput(__doc__.strip())
+    command, argument, *extra = argv
+    if command == "begin":
+        scope = "all" if argument == "all" else str(issue_number(argument))
+    elif not UUID4.fullmatch(argument):
+        raise BadInput("expected a lowercase UUID4 run ID")
+    if command == "touch":
+        issue = issue_number(extra[0])
+    if command == "take":
+        if extra[0] != "--generation" or not re.fullmatch(r"[0-9]+", extra[1]):
+            raise BadInput("expected --generation N")
+        number = int(extra[1])
+
+    with open_factory(FACTORY) as factory, _owner.lock() as runs:
+        states = _owner.unfinished(runs)
+        owner = _owner.read_owner(runs) if states or command == "begin" else None
+        if command == "take":
+            take(runs, states, owner, argument, number, confirmed, target)
+            return
+        owner = _owner.admit(runs, states, owner, begin=command == "begin")
+        if command == "begin":
+            begin(factory, runs, scope, states, owner)
+            return
+        with runs.open_dir(argument) as folder:
+            state = load_run(folder, argument)
+            if command == "touch":
+                touch(folder, state, issue)
+            elif command == "seal":
+                seal(factory, runs, folder, state)
+            else:
+                finish(folder, state)
+
+
+if __name__ == "__main__":
+    cli("run", main)

@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Run from the project root: run-tests [--serial] [--jobs N]
+    [--start-dir tests] [--pattern 'test_*.py'] [--unit-timeout SECONDS]
+    [--module STEM ...]
+
+FACTORY_TEST_JOBS defaults to min(CPUs, 8); FACTORY_TEST_UNIT_TIMEOUT
+defaults to 1200 seconds. Flags override the environment. Without --module,
+a single job or --serial uses unittest directly. Repeat --module to select
+files for separate workers, even with a single job. List exclusive modules
+in serial-tests.txt.
+
+Signal and timeout cleanup kills the worker's process group. Detached
+descendants (e.g. browser drivers or nested workers in their own sessions)
+are outside that group and may survive.
+"""
+
+import argparse
+from collections import Counter, deque
+from dataclasses import dataclass
+from fnmatch import fnmatch
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+MODULE_FILE = re.compile(r"[_a-z]\w*\.py", re.IGNORECASE)
+OUTCOMES = ("failures", "errors", "skipped", "expected_failures", "unexpected_successes")
+COUNTS = ("run", *OUTCOMES)
+
+
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
+def positive_seconds(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive, finite number of seconds")
+    return number
+
+
+def serial(args):
+    os.execv(sys.executable, [sys.executable, "-B", "-m", "unittest", "discover",
+                             "-s", args.start_dir, "-p", args.pattern])
+
+
+def discover_files(start_dir, pattern):
+    if not start_dir.is_dir():
+        return []  # Let unittest handle dotted names and invalid paths.
+    files = []
+    for path in start_dir.iterdir():
+        if path.is_dir() and (path / "__init__.py").is_file():
+            return []  # Package discovery cannot be split into individual files.
+        if MODULE_FILE.fullmatch(path.name) and fnmatch(path.name, pattern) and path.is_file():
+            files.append(path)
+    return sorted(files, key=lambda path: (-path.stat().st_size, path.name))
+
+
+def serial_modules(start_dir):
+    try:
+        lines = (start_dir / "serial-tests.txt").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return set()
+    return {line.partition("#")[0].strip() for line in lines} - {""}
+
+
+def worker(start_dir, module, result_file):
+    # Replace the script directory with the same first path as python -m.
+    if getattr(sys.flags, "safe_path", False):
+        sys.path.insert(0, os.getcwd())
+    else:
+        sys.path[0] = os.getcwd()
+    started = time.monotonic()
+    filename = module if MODULE_FILE.fullmatch(module) else module + ".py"
+    suite = unittest.TestLoader().discover(start_dir, pattern=filename)
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    counts = dict(run=result.testsRun, failures=len(result.failures), errors=len(result.errors),
+                  skipped=len(result.skipped), expected_failures=len(result.expectedFailures),
+                  unexpected_successes=len(result.unexpectedSuccesses),
+                  seconds=time.monotonic() - started)
+    Path(result_file).write_text(json.dumps(counts), encoding="utf-8")
+    return 0 if result.wasSuccessful() else 1
+
+
+@dataclass
+class Worker:
+    module: str
+    process: subprocess.Popen
+    log: Path
+    result: Path
+    started: float
+
+    def kill_group(self):
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def read_result(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or any(
+        type(data.get(name)) is not int or data[name] < 0 for name in COUNTS
+    ):
+        raise ValueError("invalid counts")
+    seconds = data.get("seconds")
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("invalid duration")
+    return Counter({name: data[name] for name in COUNTS}), seconds
+
+
+def failed(counts):
+    return any(counts[name] for name in ("failures", "errors", "unexpected_successes"))
+
+
+def collect(unit, timeout, timed_out):
+    elapsed = time.monotonic() - unit.started
+    reason = ""
+    if timed_out:
+        print(f"=== TIMEOUT {unit.module} after {timeout:g}s ===", flush=True)
+        counts, seconds = Counter(errors=1), elapsed
+    else:
+        code = unit.process.returncode
+        try:
+            counts, seconds = read_result(unit.result)
+        except (OSError, ValueError, OverflowError) as error:
+            counts, seconds = Counter(errors=1), elapsed
+            reason = f"worker exited {code} with no usable result file ({error})"
+        else:
+            if code and not failed(counts):
+                counts["errors"] += 1
+                reason = f"worker exited {code} after reporting success"
+        if failed(counts):
+            print(f"=== FAIL {unit.module} ===", flush=True)
+    if timed_out or failed(counts):
+        if reason:
+            print(reason)
+        with unit.log.open(encoding="utf-8", errors="replace") as log:
+            shutil.copyfileobj(log, sys.stdout)
+        print(flush=True)
+    return counts, seconds
+
+
+def run_batch(args, files, limit, scratch, stopped, totals, timings):
+    scratch.mkdir()
+    pending = deque(enumerate(files))
+    active = []
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    command = [sys.executable, "-B", os.path.abspath(__file__), "--worker", args.start_dir]
+    try:
+        while (pending or active) and not stopped():
+            while pending and len(active) < limit and not stopped():
+                index, path = pending.popleft()
+                log, result = scratch / f"{index}.log", scratch / f"{index}.json"
+                unit_id = path.stem if path.suffix == ".py" else path.name
+                started = time.monotonic()
+                with log.open("wb") as output:
+                    process = subprocess.Popen(
+                        [*command, unit_id, str(result)], env=env, start_new_session=True,
+                        stdout=output, stderr=subprocess.STDOUT,
+                    )
+                    active.append(Worker(path.stem, process, log, result, started))
+
+            for unit in active[:]:
+                if stopped():
+                    break
+                timed_out = False
+                if unit.process.poll() is None:
+                    if time.monotonic() - unit.started < args.unit_timeout:
+                        continue
+                    timed_out = True
+                    unit.kill_group()
+                    unit.process.wait()
+                active.remove(unit)
+                counts, seconds = collect(unit, args.unit_timeout, timed_out)
+                totals.update(counts)
+                timings.append((seconds, unit.module))
+            if active and not stopped():
+                time.sleep(0.05)
+    finally:
+        for unit in active:
+            unit.kill_group()
+        for unit in active:
+            unit.process.wait()
+
+
+def parallel(args, files, exclusive):
+    pool = [path for path in files if path.stem not in exclusive]
+    alone = [path for path in files if path.stem in exclusive]
+    interrupted = 0
+
+    def stop(signum, _frame):
+        nonlocal interrupted
+        interrupted = interrupted or signum
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, stop)
+
+    totals, timings = Counter(), []
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="factory-tests-") as tmp:
+        run_batch(args, pool, args.jobs, Path(tmp) / "pool", lambda: interrupted, totals, timings)
+        run_batch(args, alone, 1, Path(tmp) / "serial", lambda: interrupted, totals, timings)
+    if not args.module and not any(totals.values()) and not interrupted:
+        serial(args)  # Preserve unittest's own exit status when discovery found no tests.
+
+    bad = failed(totals) or interrupted
+    if interrupted:
+        print(f"run-tests: interrupted by {signal.Signals(interrupted).name} (partial results)")
+    count = totals["run"]
+    if args.module and count == 0 and not interrupted:
+        print("run-tests: no tests ran in the selected modules")
+        bad = True
+    print(f"Ran {count} {'test' if count == 1 else 'tests'} in {time.monotonic() - started:.3f}s")
+    details = [f"{name.replace('_', ' ')}={totals[name]}" for name in OUTCOMES if totals[name]]
+    if interrupted:
+        details.append("interrupted")
+    status = "FAILED" if bad else "OK"
+    print(f"{status} ({', '.join(details)})" if details else status)
+    slowest = ", ".join(f"{name} {seconds:.3f}s" for seconds, name in sorted(timings, reverse=True)[:5])
+    print(f"run-tests: {len(files)} units, {args.jobs} workers, {len(alone)} serial units; "
+          f"slowest: {slowest or 'none'}")
+    return 128 + interrupted if interrupted else int(bool(bad))
+
+
+def main():
+    if sys.argv[1:2] == ["--worker"]:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--worker", nargs=3, metavar=("START_DIR", "UNIT_ID", "RESULT_FILE"))
+        return worker(*parser.parse_args().worker)
+
+    parser = argparse.ArgumentParser(description="Run unittest discovery by test module.")
+    parser.add_argument("--serial", action="store_true", help="run unittest in one interpreter")
+    parser.add_argument("--jobs", type=positive_int,
+                        default=os.environ.get("FACTORY_TEST_JOBS", str(min(os.cpu_count() or 1, 8))))
+    parser.add_argument("--start-dir", default="tests")
+    parser.add_argument("--pattern", default="test_*.py")
+    parser.add_argument("--module", action="append", metavar="STEM",
+                        help="run only this discovered module (repeatable)")
+    parser.add_argument("--unit-timeout", type=positive_seconds,
+                        default=os.environ.get("FACTORY_TEST_UNIT_TIMEOUT", "1200"))
+    args = parser.parse_args()
+    if args.module and args.serial:
+        parser.error("--serial cannot be combined with --module")
+    if not args.module and (args.serial or args.jobs == 1):
+        serial(args)
+    start_dir = Path(args.start_dir)
+    files = discover_files(start_dir, args.pattern)
+    if args.module:
+        available = {path.stem for path in files}
+        selected = set()
+        for stem in args.module:
+            if stem in selected:
+                parser.error(f"duplicate --module {stem!r}")
+            if stem not in available:
+                parser.error(f"--module {stem!r} matches no individually discoverable file "
+                             f"in {args.start_dir!r} with --pattern {args.pattern!r}")
+            selected.add(stem)
+        files = [path for path in files if path.stem in selected]
+    elif not files:
+        serial(args)
+    return parallel(args, files, serial_modules(start_dir))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

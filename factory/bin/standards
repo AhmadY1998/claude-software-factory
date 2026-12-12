@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Sync and locate the factory's pinned OWASP references."""
+
+import argparse
+import fcntl
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+FACTORY = Path(__file__).resolve().parents[1]
+OWASP = FACTORY / "standards" / "owasp"
+GROUPS = {"sheets": "cheatsheets", "asvs": "asvs"}
+PROJECT_ADDITIONS = """# Engineering standards
+
+The [factory floor](../factory/standards/floor.md) always applies.
+Project additions may add or tighten rules.
+
+## Testing additions
+
+## Security additions
+
+## Code organization additions
+"""
+
+
+def init():
+    target = FACTORY.parent / "docs" / "engineering-standards.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with target.open("x", encoding="utf-8") as doc:
+            doc.write(PROJECT_ADDITIONS)
+    except FileExistsError:
+        pass
+    print(target)
+
+
+def references(config, requested):
+    """Yield unique (repository, relative file path) pairs in config order."""
+    seen = set()
+    for surface, groups in config["surfaces"].items():
+        if surface not in requested:
+            continue
+        for group, names in groups.items():
+            repo = GROUPS[group]
+            directory = Path(config["owasp"][repo]["path"])
+            for name in names:
+                ref = (repo, directory / name)
+                if ref not in seen:
+                    seen.add(ref)
+                    yield ref
+
+
+def git(cwd, *args, text=True):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=text)
+
+
+def problems(copy, pin, files):
+    if copy.is_symlink():
+        return [f"Symlinked OWASP checkout at {copy}"]
+    if not (copy / ".git").is_dir():
+        return [f"Missing OWASP checkout at {copy}"]
+
+    head = git(copy, "rev-parse", "--verify", "HEAD")
+    if head.returncode != 0:
+        return [f"Cannot read OWASP checkout HEAD at {copy} (expected {pin})"]
+    actual = head.stdout.strip()
+    if actual != pin:
+        return [f"OWASP checkout at {copy} has HEAD {actual} (expected {pin})"]
+    errors = []
+    for path in files:
+        ref = copy / path
+        if any(part.is_symlink() for part in (ref, *ref.parents) if copy in part.parents):
+            errors.append(f"Symlinked OWASP reference {ref}")
+        elif not ref.is_file():
+            errors.append(f"Missing OWASP reference {ref}")
+        else:
+            blob = git(copy, "cat-file", "blob", f"HEAD:{path.as_posix()}", text=False)
+            try:
+                matches = blob.returncode == 0 and ref.read_bytes() == blob.stdout
+            except OSError:
+                matches = False
+            if not matches:
+                errors.append(f"OWASP reference differs from HEAD: {ref}")
+    return errors
+
+
+def sync_copy(copy, spec, files):
+    if not problems(copy, spec["commit"], files):
+        return
+    with tempfile.TemporaryDirectory(prefix=f".{copy.name}-", dir=copy.parent) as temp:
+        stage = Path(temp) / copy.name
+        stage.mkdir()
+        commands = [
+            ("init", "--quiet"),
+            ("remote", "add", "origin", spec["repo"]),
+            ("fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none",
+             "origin", spec["commit"]),
+            ("sparse-checkout", "set", "--no-cone", f'/{spec["path"]}/'),
+            ("checkout", "--quiet", "--detach", "FETCH_HEAD"),
+        ]
+        for command in commands:
+            result = git(stage, *command)
+            if result.returncode != 0:
+                raise ValueError(f"Cannot sync {copy.name} ({command[0]} failed):\n"
+                                 f"{result.stderr.strip()}")
+        errors = problems(stage, spec["commit"], files)
+        if errors:
+            raise ValueError("\n".join(errors))
+
+        previous = Path(temp) / "previous"
+        if copy.exists() or copy.is_symlink():
+            copy.rename(previous)
+        try:
+            stage.rename(copy)
+        except OSError:
+            if previous.exists() or previous.is_symlink():
+                previous.rename(copy)
+            raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("init", "sync", "check"):
+        commands.add_parser(command)
+    commands.add_parser("refs").add_argument("surfaces", nargs="+")
+    args = parser.parse_args()
+    try:
+        if args.command == "init":
+            init()
+            return 0
+
+        config = json.loads((FACTORY / "config.json").read_text(encoding="utf-8"))["standards"]
+        if args.command == "refs":
+            requested = set(args.surfaces) - {"none"}
+            unknown = requested - config["surfaces"].keys()
+            if unknown:
+                raise ValueError(f"Unknown surface: {', '.join(sorted(unknown))}")
+            for repo, path in references(config, requested):
+                print(OWASP / repo / path)
+            return 0
+
+        copies = config["owasp"]
+        mapped_files = {repo: [] for repo in copies}
+        for repo, path in references(config, config["surfaces"]):
+            mapped_files[repo].append(path)
+
+        if args.command == "sync":
+            OWASP.mkdir(parents=True, exist_ok=True)
+            with (OWASP / ".sync.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                for repo, spec in copies.items():
+                    sync_copy(OWASP / repo, spec, mapped_files[repo])
+        else:
+            errors = []
+            for repo, spec in copies.items():
+                errors.extend(problems(OWASP / repo, spec["commit"], mapped_files[repo]))
+            if errors:
+                raise ValueError("\n".join(errors))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"standards {args.command}: {exc}", file=sys.stderr)
+        if args.command == "check":
+            print("Run `factory/bin/standards sync`.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

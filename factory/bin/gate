@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""The deterministic gate: does the job's branch pass the repo's checks?
+
+Usage:
+  gate <job-id>            write round-N/checks.md; exit 0 on PASS, 1 on FAIL
+  gate <job-id> --merge    same, as round-N/merge-checks.md (job merge runs it)
+  gate --hook              builder SubagentStop hook: run the checks once, exit 2 on failure
+
+The gate runs the main checkout's factory/checks.sh inside the job's worktree,
+so a branch can't change the checks it is judged by. It also fails when the
+branch or worktree changes installer-managed paths, hook/config paths, reserved
+state, project metadata or any path matching config.json `protected_paths`
+(fnmatch, where `*` also matches `/`). Matching is case-insensitive.
+"""
+
+import fnmatch
+import json
+import os
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+import _owner
+from _payload import COPY_DIRS, copied_path, reserved_path, under
+from _state import JOB_ID, Refused, access_job, app_commands, open_factory
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORY = REPO / "factory"
+CONFIG = json.loads((FACTORY / "config.json").read_text())
+CHECKS = FACTORY / "checks.sh"
+QUALITY_REPORT = FACTORY / "bin" / "quality-report"
+TAIL = 80
+HOOK_CONFIG_ROOTS = (".githooks", ".claude/hooks", ".codex", ".mcp.json")
+HOOK_CONFIG_PATHSPECS = tuple(f":(top,icase){root}"
+                             for root in (".githooks", ".claude", ".codex", ".mcp.json"))
+PROTECTED_COPY_ROOTS = {folder.casefold() for folder in COPY_DIRS}
+PROTECTED_PATTERNS = [pattern.casefold() for pattern in CONFIG["protected_paths"]]
+
+
+def die(msg):
+    print(f"gate: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def git(worktree, *args):
+    res = subprocess.run(["git", *args], cwd=worktree, capture_output=True)
+    if res.returncode != 0:
+        diagnostic = res.stderr.decode("utf-8", errors="backslashreplace").strip()
+        raise Refused(f"`git {' '.join(args)}` failed (exit {res.returncode}): {diagnostic}")
+    return res.stdout.decode("utf-8", errors="backslashreplace")
+
+
+def hook_config_path(path):
+    folded = path.casefold()
+    root, _, rest = folded.partition("/")
+    return (folded == ".claude"
+            or any(under(folded, prefix) for prefix in HOOK_CONFIG_ROOTS)
+            or (root == ".claude" and fnmatch.fnmatchcase(rest.partition("/")[0], "settings*.json")))
+
+
+def protected_path(path):
+    folded = path.casefold()
+    return (hook_config_path(path) or reserved_path(path)
+            or folded in PROTECTED_COPY_ROOTS or folded == "docs/project.json"
+            or copied_path(path, ignore_case=True)
+            or any(fnmatch.fnmatchcase(folded, pattern) for pattern in PROTECTED_PATTERNS))
+
+
+def diff_paths(worktree, *revisions):
+    diff = git(worktree, "diff", "--name-status", "-z",
+               "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", *revisions, "--")
+    fields = iter(diff.split("\0")[:-1])
+    for status in fields:
+        path = next(fields, None)
+        if not status or not path:
+            raise Refused("Git returned an incomplete path diff")
+        yield status[0], path
+        if status.startswith(("R", "C")):
+            destination = next(fields, None)
+            if not destination:
+                raise Refused("Git returned an incomplete rename or copy")
+            yield status[0], destination
+
+
+def protected_changes(worktree, base):
+    """Inspect committed, staged, unstaged and untracked paths independently."""
+    hits = {}
+    for revisions in ((f"{base}...HEAD",), ("--cached", "HEAD"), ()):
+        for status, path in diff_paths(worktree, *revisions):
+            if protected_path(path):
+                hits[status, path] = None
+    for extra, predicate in (((), protected_path),
+                             (("--ignored", "--", *HOOK_CONFIG_PATHSPECS), hook_config_path)):
+        paths = git(worktree, "ls-files", "-z", "--others", "--exclude-standard", *extra)
+        for path in paths.split("\0")[:-1]:
+            # Git can report a nested repository as a single directory entry.
+            if predicate(path) or (path.endswith("/") and hook_config_path(path[:-1])):
+                hits["?", path] = None
+    return list(hits)
+
+
+def missing_app_commands(worktree):
+    try:
+        with open_factory(worktree) as tree:
+            agents_md = tree.read("AGENTS.md")
+    except (OSError, Refused, UnicodeDecodeError):
+        agents_md = ""
+    commands = app_commands(agents_md)
+    return [
+        f'- AGENTS.md has no "{heading}" command: add a "## {heading}" heading with one fenced command {detail}'
+        for heading, detail in (
+            ("Dev server", "containing <port>"),
+            ("Seed data", "that creates the test accounts and prints them"),
+        ) if not commands[heading]
+    ]
+
+
+def run_checks(worktree, base):
+    start = time.monotonic()
+    res = subprocess.run(
+        ["bash", str(CHECKS)], cwd=worktree, capture_output=True, text=True,
+        env={**os.environ, "FACTORY_BASE": base},
+    )
+    return res, int(time.monotonic() - start)
+
+
+def standards_results(code, stdout):
+    if code not in (0, 1):
+        return "No standards results."
+    lines = stdout.removesuffix("\n").rsplit("\n", 4)[-4:]
+    bullets = []
+    for rule, line in zip(("S1", "S2", "S3", "T2"), lines):
+        prefix, _, outcome = line.partition(": ")
+        if prefix != f"STANDARDS RESULT {rule}" or outcome not in ("PASS", "FAIL", "SKIPPED"):
+            break
+        bullets.append(f"- {rule}: {outcome}")
+    return "\n".join(bullets) if len(bullets) == 4 else "No standards results."
+
+
+def quality_report(worktree, base):
+    try:
+        res = subprocess.run(
+            [str(QUALITY_REPORT), worktree, base], stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, errors="replace",
+        )
+    except OSError:
+        return "- Quality report could not run."
+    if res.returncode:
+        return f"- Quality report exited with status {res.returncode}."
+    return res.stdout.strip() or "- Quality report produced no results."
+
+
+@contextmanager
+def job_folder(job_id):
+    if not JOB_ID.fullmatch(job_id):
+        die("invalid job ID")
+    with open_factory(FACTORY) as factory, factory.open_dir("jobs") as jobs, jobs.open_dir(job_id) as folder:
+        yield folder
+
+
+def load_job(job_id):
+    with job_folder(job_id) as folder:
+        job = folder.read_json("job.json")
+    if job.get("id") != job_id:
+        die("job.json ID does not match the job directory")
+    if not job.get("base"):
+        die(f"{job_id} predates base pinning; delete factory/jobs/{job_id} and re-run")
+    return job
+
+
+def gate(job_id, merge, action):
+    job = load_job(job_id)
+    worktree = job["worktree"]
+    if job["round"] < 1:
+        die(f"{job_id} hasn't started a build round")
+    round_name = f"round-{job['round']}"
+    commit = git(worktree, "rev-parse", "HEAD").strip()
+    base = job.get("merged_upstream") if merge else job["base"]
+    if not base:
+        die(f"{job_id} has no recorded upstream commit; use `job merge`")
+    name = "merge-checks" if merge else "checks"
+    summary = []
+    app_section = ""
+    try:
+        protected = protected_changes(worktree, base)
+    except (Refused, OSError, ValueError) as error:
+        skip = f"Validation skipped because protected path inspection failed: {error}"
+        protected_section = "Inspection failed."
+        outcome = f"validation skipped, protected path inspection failed: {error}"
+    else:
+        skip = ""
+        protected_section = "None changed."
+        if protected:
+            skip = "Validation skipped because protected paths changed."
+            evidence = [f"{status} {path}" for status, path in protected]
+            protected_section = "\n".join(f"- {hit}" for hit in evidence)
+            changed = ", ".join(evidence)
+            summary.append(f"Protected paths: changed: {changed}")
+            outcome = f"validation skipped, protected paths changed: {changed}"
+    if skip:
+        verdict = "FAIL"
+        log = skip + "\n"
+        summary.insert(0, skip)
+        standards = "No standards results."
+        checks_section = skip
+        quality = "- Quality report skipped."
+    else:
+        access = access_job(job)
+        missing = missing_app_commands(worktree) if access else []
+        checks, seconds = run_checks(worktree, base)
+        code = checks.returncode
+        log = checks.stdout + checks.stderr
+        verdict = "PASS" if code == 0 and not missing else "FAIL"
+        summary.extend([
+            f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",
+            "Protected paths: none changed",
+        ])
+        outcome = f"checks.sh exit {code} in {seconds}s"
+        standards = standards_results(code, checks.stdout)
+        tail = "\n".join(log.rstrip().splitlines()[-TAIL:])
+        checks_section = f"Exit {code} in {seconds}s. Last {TAIL} lines of {name}.log:\n\n```\n{tail}\n```"
+        if access:
+            app_section = "\n## App commands\n\n" + ("\n".join(missing) or "Documented.") + "\n"
+        if missing:
+            summary.append("App commands: missing (see App commands)")
+            outcome += ", app commands missing"
+        quality = quality_report(worktree, base)
+    summary.append(
+        f"Commit {commit[:7]}" + (f", synced with {job['base_branch']} at {base[:12]}" if merge else ""),
+    )
+    report = (
+        f"GATE: {verdict}\nCOMMIT: {commit}\n\n"
+        "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
+        f"## Protected paths\n{protected_section}\n\n"
+        f"## Standards checks\n\n{standards}\n\n"
+        f"## checks.sh\n{checks_section}\n{app_section}"
+        f"\n## Report only\n\n{quality}\n"
+    )
+    with _owner.guard(), job_folder(job_id) as folder, folder.open_dir(round_name) as rd:
+        if action and not _owner.merge_gate_action(job_id, action):
+            raise Refused("the merge gate's owner approval is no longer in flight")
+        rd.write(f"{name}.log", log)
+        rd.write(f"{name}.md", report)
+    print(f"GATE: {verdict} ({job_id} round {job['round']}, {outcome})")
+    sys.exit(0 if verdict == "PASS" else 1)
+
+
+def hook():
+    event = json.load(sys.stdin)
+    if event.get("stop_hook_active"):
+        sys.exit(0)  # one nudge per stop; the gate decides
+    with open(Path(event["agent_transcript_path"]).expanduser()) as f:
+        content = json.loads(f.readline())["message"]["content"]
+    prompt = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
+    # Parses the job header defined in .claude/skills/factory/SKILL.md (Every prompt starts with the job's header)
+    job_id = prompt.split("Job: ", 1)[1].split(".", 1)[0]
+    job = load_job(job_id)
+    protected = protected_changes(job["worktree"], job["base"])
+    if protected:
+        paths = ", ".join(dict.fromkeys(path for _, path in protected))
+        print(f"Protected path changed: {paths}. Restore it or write STATUS: BLOCKED in build.md.",
+              file=sys.stderr)
+        sys.exit(2)
+    checks, _ = run_checks(job["worktree"], job["base"])
+    code = checks.returncode
+    if code != 0:
+        log = checks.stdout + checks.stderr
+        tail = "\n".join(log.rstrip().splitlines()[-40:])
+        print(f"factory/checks.sh fails in your worktree (exit {code}). The gate will reject this "
+              f"build. Fix it, or write STATUS: BLOCKED in build.md if you can't.\n\n{tail}",
+              file=sys.stderr)
+        sys.exit(2)
+
+
+def main(argv):
+    if argv == ["--hook"]:
+        return hook()
+    action = None
+    if len(argv) == 2 and argv[1] == "--merge":
+        action = _owner.merge_gate_action(argv[0], os.environ.get("FACTORY_OWNER_ACTION"))
+    if not action:
+        _owner.enter()
+    if len(argv) == 1 and not argv[0].startswith("-"):
+        gate(argv[0], merge=False, action=None)
+    elif len(argv) == 2 and argv[1] == "--merge":
+        gate(argv[0], merge=True, action=action)
+    else:
+        die(__doc__.strip())
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (Refused, OSError, ValueError) as error:
+        die(str(error))

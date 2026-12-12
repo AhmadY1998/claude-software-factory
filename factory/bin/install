@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Install factory files from a committed source tree or verify a project's copy."""
+
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import uuid
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from _payload import COPY_DIRS, COPY_FILES, JOURNAL, RECORD, copied_path, hex_string, parse_record, under
+from _state import Refused, UUID4, check_connection, cli, component, open_factory
+
+MODES = {"100644": 0o644, "100755": 0o755}
+REQUIRED_PAYLOAD = {"factory/bin/job", "factory/config.json", ".claude/skills/factory/SKILL.md"}
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+@dataclass(frozen=True)
+class File:
+    data: bytes
+    mode: str
+
+    def signature(self):
+        return {"sha256": sha256(self.data), "mode": self.mode}
+
+
+def git_env():
+    # A caller such as a Git hook may have another repository selected in its environment.
+    local_vars = subprocess.check_output(["git", "rev-parse", "--local-env-vars"]).decode().split()
+    env = {key: value for key, value in os.environ.items() if key not in local_vars}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
+def source_files(source, revision):
+    env = git_env()
+
+    def git(*args, error):
+        result = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(source), *args],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True,
+        )
+        if result.returncode:
+            raise Refused(error)
+        return result.stdout
+
+    root = git("rev-parse", "--show-toplevel", error="source is not a git checkout")
+    if Path(os.fsdecode(root.removesuffix(b"\n"))).resolve() != source:
+        raise Refused("source is not a git checkout")
+    commit = git("rev-parse", "--verify", "--end-of-options", revision + "^{commit}",
+                 error=f"invalid source commit {revision!r}").decode("ascii").strip()
+    if not hex_string(commit, 40):
+        raise Refused("expected a 40-hex source commit")
+
+    tree = git("ls-tree", "-r", "-t", "-z", commit, error=f"cannot read source tree {commit}")
+    entries = {}
+    for entry in tree.split(b"\0")[:-1]:
+        header, raw_path = entry.split(b"\t", 1)
+        mode, kind, oid = header.decode("ascii").split()
+        path = os.fsdecode(raw_path)
+        if under(path.casefold(), RECORD):
+            raise Refused(f"source contains {RECORD} and is an installed copy")
+        if under(path.casefold(), JOURNAL):
+            raise Refused(f"source contains {JOURNAL}")
+        if not copied_path(path):
+            if mode in ("120000", "160000") and any(
+                under(prefix, path) for prefix in COPY_DIRS + COPY_FILES
+            ):
+                raise Refused(f"unsupported source entry {path!r}")
+            continue
+        if kind == "tree" and path not in COPY_FILES:
+            continue
+        if kind != "blob" or mode not in MODES:
+            raise Refused(f"unsupported source entry {path!r}")
+        entries[path] = (mode, oid)
+
+    missing = REQUIRED_PAYLOAD - entries.keys()
+    if missing:
+        raise Refused(f"source revision is missing required factory files: {', '.join(sorted(missing))}")
+    files = {
+        path: File(git("cat-file", "blob", oid, error=f"cannot read source blob {path!r}"), mode)
+        for path, (mode, oid) in entries.items()
+    }
+    return {"commit": commit, "files": {path: file.signature() for path, file in files.items()}}, files
+
+
+def create_project_dir(folder, name, mode=0o755):
+    try:
+        os.mkdir(component(name), mode=mode, dir_fd=folder.fd)
+    except FileExistsError:
+        pass
+    return folder.open_dir(name)
+
+
+@contextmanager
+def parent_directory(root, path, create=False):
+    *parents, name = path.split("/")
+    with ExitStack() as stack:
+        folder = root
+        for part in parents:
+            child = create_project_dir(folder, part) if create else folder.open_dir(part)
+            folder = stack.enter_context(child)
+        yield folder, name
+
+
+def read_file(root, path, *, allow_directory=False):
+    try:
+        with parent_directory(root, path) as (folder, name):
+            mode = folder.mode(name)
+            if mode is None or (allow_directory and stat.S_ISDIR(mode)):
+                return None
+            if not stat.S_ISREG(mode):
+                raise Refused(f"{path!r} is not a regular file")
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder.fd)
+            with os.fdopen(fd, "rb") as file:
+                mode = os.fstat(file.fileno()).st_mode
+                if not stat.S_ISREG(mode):
+                    raise Refused(f"{path!r} is not a regular file")
+                return File(file.read(), "100755" if mode & stat.S_IXUSR else "100644")
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise Refused(f"cannot read {path!r}: {error.strerror}") from error
+
+
+def read_record(project, path):
+    file = read_file(project, path)
+    return parse_record(file.data, path) if file is not None else None
+
+
+def write_json(folder, name, value):
+    folder.write(name, json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
+def write_file(project, path, file):
+    with parent_directory(project, path, create=True) as (folder, name):
+        require_regular(folder, name, path)
+        temporary = f".tmp-{uuid.uuid4().hex}"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=folder.fd)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(file.data)
+                stream.flush()
+                os.fchmod(stream.fileno(), MODES[file.mode])
+                os.fsync(stream.fileno())
+            folder.replace(temporary, name)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=folder.fd)
+            except FileNotFoundError:
+                pass
+
+
+def require_regular(folder, name, path):
+    mode = folder.mode(name)
+    if mode is not None and not stat.S_ISREG(mode):
+        raise Refused(f"{path!r} is not a regular file")
+
+
+def remove_file(project, path):
+    with parent_directory(project, path) as (folder, name):
+        require_regular(folder, name, path)
+        os.unlink(name, dir_fd=folder.fd)
+
+
+def scan_runs(runs):
+    for run_id in runs.names():
+        if not UUID4.fullmatch(run_id):
+            continue
+        try:
+            with runs.open_dir(run_id) as folder:
+                state = folder.read_json("run.json")
+        except (OSError, ValueError, Refused) as error:
+            raise Refused(f"cannot read factory/runs/{run_id}/run.json") from error
+        if not isinstance(state, dict) or not isinstance(state.get("status"), str):
+            raise Refused(f"invalid status in factory/runs/{run_id}/run.json")
+        if state["status"] != "done":
+            raise Refused(f"unfinished run {run_id}")
+
+
+def journal_blocker(pending, commit):
+    if pending is not None and pending["commit"] != commit:
+        return f"finish the interrupted install of {pending['commit']} first"
+    return None
+
+
+def ancestors(path):
+    parent, _, _ = path.rpartition("/")
+    while parent:
+        yield parent
+        parent, _, _ = parent.rpartition("/")
+
+
+def directories_to_replace(project, path, retired, retired_parents):
+    def inspect(folder, prefix):
+        yield prefix
+        for name in folder.names():
+            child = f"{prefix}/{name}"
+            mode = folder.mode(name) or 0
+            if child in retired_parents and stat.S_ISDIR(mode):
+                with folder.open_dir(name) as directory:
+                    yield from inspect(directory, child)
+            elif child not in retired or not stat.S_ISREG(mode):
+                raise Refused(f"cannot replace directory {path!r} with a file: "
+                              f"{child!r} is project-owned or unsafe")
+
+    try:
+        with parent_directory(project, path) as (folder, name):
+            if stat.S_ISDIR(folder.mode(name) or 0):
+                with folder.open_dir(name) as directory:
+                    return set(inspect(directory, path))
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        raise Refused(f"cannot inspect {path!r}: {error.strerror}") from error
+    return set()
+
+
+def inspect_files(project, record, pending, desired, files):
+    old = record["files"] if record is not None else {}
+    staged = pending["files"] if pending is not None else {}
+    incoming = desired["files"]
+    retired = (old.keys() | staged.keys()) - incoming.keys()
+    retired_parents = {parent for path in retired for parent in ancestors(path)}
+    files_becoming_dirs = retired & {parent for path in incoming for parent in ancestors(path)}
+    current_files, directories = set(), set()
+    edits, unrecorded, changes = [], [], {}
+    for path in sorted(old.keys() | staged.keys() | files.keys()):
+        # Ancestors sort before descendants. A regular file blocks its descendants
+        # until it is removed, or the descendants have already been removed.
+        if any(parent in current_files for parent in ancestors(path)):
+            current = None
+        else:
+            if path in incoming and path in retired_parents:
+                directories.update(directories_to_replace(project, path, retired, retired_parents))
+            current = read_file(project, path,
+                                allow_directory=path in directories or path in files_becoming_dirs)
+            if current is not None:
+                current_files.add(path)
+        target = files.get(path)
+        if current is None:
+            # Pending additions may be absent, as may deletions already applied.
+            edited = path in old and (pending is None or path in staged)
+        else:
+            allowed = (old.get(path), staged.get(path))
+            if allowed == (None, None):
+                # Neither the record nor the journal owns this path.
+                if current.signature() != incoming[path]:
+                    unrecorded.append(path)
+                edited = False
+            else:
+                edited = current.signature() not in allowed
+        if edited:
+            edits.append(path)
+        if current != target:
+            if current is None:
+                action = "added"
+            elif target is None:
+                action = "removed"
+            elif current.data == target.data:
+                action = "mode"
+            else:
+                action = "changed"
+            changes[path] = (action, current, target)
+    return (edits, unrecorded), changes, directories
+
+
+def edited_message(blocked, root):
+    edits, unrecorded = blocked
+    quoted = shlex.quote(root)
+    lines = []
+    if edits:
+        lines.append("hand-edited files")
+        lines.extend(f"  {path!r}" for path in edits)
+    if unrecorded:
+        lines.extend(f"Unrecorded file differs: {path!r}" for path in unrecorded)
+        lines.append(
+            "The install record does not own these files. To connect an existing project, "
+            f"review factory/bin/install {quoted} --diff, move the listed files aside, "
+            "reconcile any project settings (such as factory/config.json values the project "
+            f"changed), then install and run factory/bin/install verify {quoted}."
+        )
+    return "\n".join(lines)
+
+
+def show_diff(project, root, desired, files, *, show_content=False):
+    record = read_record(project, RECORD)
+    pending = read_record(project, JOURNAL)
+    blocker = journal_blocker(pending, desired["commit"])
+    if blocker:
+        print(blocker)
+    blocked, changes, _ = inspect_files(project, record, pending, desired, files)
+    collisions = set(blocked[0]) | set(blocked[1])
+    for path, (action, current, target) in changes.items():
+        if path in collisions and not show_content:
+            continue
+        label = path if path.isprintable() else repr(path)
+        print(f"{action} {label}")
+        if action == "mode":
+            print(f"  {current.mode} -> {target.mode}")
+            continue
+        before = current.data if current is not None else b""
+        after = target.data if target is not None else b""
+        if b"\0" in before or b"\0" in after:
+            print("  binary")
+            continue
+        try:
+            old_lines = before.decode("utf-8").splitlines(keepends=True)
+            new_lines = after.decode("utf-8").splitlines(keepends=True)
+        except UnicodeDecodeError:
+            print("  binary")
+            continue
+        for line in difflib.unified_diff(
+            old_lines, new_lines,
+            fromfile=f"a/{label}" if current is not None else "/dev/null",
+            tofile=f"b/{label}" if target is not None else "/dev/null",
+        ):
+            sys.stdout.write(line)
+            if not line.endswith("\n"):
+                print("\n\\ No newline at end of file")
+    print(f"from {record['commit'] if record is not None else 'not installed'}")
+    print(f"to {desired['commit']}")
+    if any(blocked):
+        print(edited_message(blocked, root))
+
+
+def verify(project):
+    record = read_record(project, RECORD)
+    pending = read_record(project, JOURNAL)
+    problems = ["install interrupted"] if pending is not None else []
+    if record is not None:
+        for path, expected in sorted(record["files"].items()):
+            try:
+                file = read_file(project, path)
+            except Refused as error:
+                problems.append(str(error))
+                continue
+            if file is None:
+                problems.append(f"missing {path!r}")
+                continue
+            actual = file.signature()
+            if actual["sha256"] != expected["sha256"]:
+                problems.append(f"changed {path!r}")
+            if actual["mode"] != expected["mode"]:
+                problems.append(f"mode {path!r}")
+    if problems:
+        raise Refused("\n".join(problems))
+    if record is None:
+        raise Refused("not installed")
+    print(record["commit"])
+
+
+def registry_home(root):
+    configured_home = os.environ.get("FACTORY_HOME")
+    home = Path(configured_home) if configured_home else Path.home() / ".factory"
+    if not home.is_absolute():
+        raise Refused("FACTORY_HOME must be an absolute path")
+    home = home.resolve()
+    if home == root or root in home.parents:
+        raise Refused("FACTORY_HOME must be outside the target checkout")
+    return home
+
+
+def check_target(root):
+    message = "target must be the top level of a Git repository's main checkout"
+    env = git_env()
+
+    def git_path(option):
+        result = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", option],
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True)
+        if result.returncode:
+            raise Refused(message)
+        return Path(os.fsdecode(result.stdout.removesuffix(b"\n"))).resolve()
+
+    if git_path("--show-toplevel") != root or git_path("--git-dir") != git_path("--git-common-dir"):
+        raise Refused(message)
+
+
+def install(project, root, desired, files, home):
+    key = sha256(root.encode("utf-8"))[:16] + ".json"
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (open_factory(home) as registry,
+          registry.open_dir("projects", create=True) as projects, projects.lock()):
+        def checks():
+            connected = check_connection(projects, key, root)
+            record = read_record(project, RECORD)
+            pending = read_record(project, JOURNAL)
+            blocker = journal_blocker(pending, desired["commit"])
+            if blocker:
+                raise Refused(blocker)
+            blocked, changes, directories = inspect_files(project, record, pending, desired, files)
+            if any(blocked):
+                raise Refused(edited_message(blocked, root))
+            return connected, pending, changes, directories
+
+        # Refuse before creating a missing lock directory. Recheck under the lock in
+        # case run begin or an installer using another registry got there first.
+        try:
+            with project.open_dir("factory") as factory:
+                has_runs = factory.mode("runs") is not None
+        except FileNotFoundError:
+            has_runs = False
+        if not has_runs:
+            checks()
+
+        with (create_project_dir(project, "factory") as factory,
+              create_project_dir(factory, "runs", mode=0o700) as runs, runs.lock()):
+            scan_runs(runs)
+            connected, pending, changes, directories = checks()
+            if pending is None:
+                write_json(factory, "install.pending.json", desired)
+
+            summary = {"commit": desired["commit"], "record": RECORD,
+                       "added": [], "changed": [], "removed": []}
+            for path, (action, _, target) in changes.items():
+                if target is None:
+                    remove_file(project, path)
+                summary["changed" if action == "mode" else action].append(path)
+            for path in sorted(directories, reverse=True):
+                with parent_directory(project, path) as (folder, name):
+                    os.rmdir(name, dir_fd=folder.fd)
+            for path, (_, _, target) in changes.items():
+                if target is not None:
+                    write_file(project, path, target)
+
+            write_json(factory, "install.json", desired)
+            if not connected:
+                write_json(projects, key, {
+                    "root": root, "connected": datetime.now(timezone.utc).isoformat(),
+                })
+            os.unlink("install.pending.json", dir_fd=factory.fd)
+
+    print(json.dumps(summary))
+    print('Run git config --local core.hooksPath "$(git rev-parse --show-toplevel)/.githooks" in the project.', file=sys.stderr)
+    print("Run factory/bin/standards sync in the project.", file=sys.stderr)
+    print("Commit factory/install.json with the installed files. "
+          "A fresh, unregistered clone without it can merge automatically.", file=sys.stderr)
+    print("Add these lines to the project's .gitignore:", file=sys.stderr)
+    print("\n".join(("/factory/jobs/", "/factory/runs/", "/factory/plans/",
+                     "/factory/standards/owasp/", "/factory/cache/",
+                     "/factory/owner-policy.json", "/.worktrees/", "/node_modules/", "/.venv/",
+                     "__pycache__/", ".pytest_cache/")), file=sys.stderr)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="install", allow_abbrev=False, description=__doc__)
+    verifying = argv[:1] == ["verify"]
+    if verifying:
+        parser.prog += " verify"
+    else:
+        parser.add_argument("--commit", default="HEAD", metavar="REV")
+        parser.add_argument("--diff", action="store_true", help="preview changes without writing")
+        parser.add_argument("--show-content", action="store_true", help="include collision content with --diff")
+        parser.epilog = "Use install verify PROJECT_DIR to check an existing installation."
+    parser.add_argument("project_dir", metavar="PROJECT_DIR")
+    args = parser.parse_args(argv[1:] if verifying else argv)
+    if not verifying and args.show_content and not args.diff:
+        parser.error("--show-content requires --diff")
+
+    root = os.path.realpath(args.project_dir)
+    with open_factory(root) as project:
+        if verifying:
+            verify(project)
+            return
+        source = Path(__file__).resolve().parents[2]
+        if os.path.samestat(os.fstat(project.fd), source.stat()):
+            raise Refused("target resolves to the source checkout")
+        with open_factory(source / "factory") as factory:
+            if factory.mode("install.json") is not None:
+                raise Refused(f"source contains {RECORD} and is an installed copy")
+        check_target(Path(root))
+        home = registry_home(Path(root))
+        desired, files = source_files(source, args.commit)
+        if args.diff:
+            show_diff(project, root, desired, files, show_content=args.show_content)
+        else:
+            install(project, root, desired, files, home)
+
+
+if __name__ == "__main__":
+    cli("install", main)

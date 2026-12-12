@@ -1,0 +1,803 @@
+#!/usr/bin/env python3
+"""Store and publish a batch approved in /shape.
+
+Usage:
+  plan init OWNER/REPO
+  plan brief P           write brief Markdown from stdin
+  plan draft P D         write {title,body} JSON from stdin (add issue to edit)
+  plan preview P
+  plan approve P DIGEST
+  plan publish P
+  plan status P          print the plan's state as JSON; writes nothing
+"""
+
+import difflib
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from _labels import ensure_label
+from _state import (BadInput, Refused, UUID4, blocked_footer, cli, json_load, json_text,
+                    open_factory)
+
+FACTORY = Path(__file__).resolve().parents[1]
+DRAFT_ID = re.compile(r"d[0-9]{3}")
+ISSUE_REF = re.compile(r"#[1-9][0-9]*")
+DIGEST = re.compile(r"[0-9a-f]{64}")
+REPO = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+")
+FACTORY_MARKER = re.compile(
+    r"<!-- (?:factory |(?:shape|factory-[^:\s]+):(?:(?!-->).)*)-->")
+LABEL = json_load((FACTORY / "config.json").read_text(encoding="utf-8"))["labels"]["queue"]
+RESERVED = "<!-- shape:"
+HOSTED = "FACTORY_HOSTED_SESSION"
+PLAN_KEYS = {"id", "repo", "approved", "pending", "published"}
+RECORD_KEYS = {"id", "kind", "digest", "requested", "outcome"}
+PUBLISH_EXTRA = {"published", "retries", "last_error"}
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+REVIEW = re.compile(r"review-([1-9][0-9]*)\.md")
+VERDICTS = {"VERDICT: CLEAN": "CLEAN", "VERDICT: BLOCKING": "BLOCKING"}
+
+
+def valid_repo(repo):
+    return (isinstance(repo, str) and REPO.fullmatch(repo)
+            and repo.split("/")[1] not in {".", ".."})
+
+
+def issue_number(number):
+    return type(number) is int and number > 0
+
+
+def valid_draft(draft, template):
+    if not isinstance(draft, dict):
+        return False
+    fields = {"title", "body"}
+    if template == 3 and "issue" in draft:
+        if not issue_number(draft["issue"]):
+            return False
+        fields.add("issue")
+    return (draft.keys() == fields
+            and all(isinstance(draft[key], str) and draft[key].strip() and RESERVED not in draft[key]
+                    for key in ("title", "body"))
+            and draft["title"].splitlines() == [draft["title"]])
+
+
+def marker(plan_id, draft_id):
+    return f"<!-- shape:{plan_id}/{draft_id} -->"
+
+
+def draft_blockers(draft, template):
+    if template is None:
+        return None, []
+    if template == 2:
+        return blocked_footer(draft["body"], DRAFT_ID.pattern)
+    offset, blockers = blocked_footer(draft["body"], rf"(?:{DRAFT_ID.pattern}|#[^,\s]*)")
+    for blocker in blockers:
+        if blocker.startswith("#") and not ISSUE_REF.fullmatch(blocker):
+            raise Refused(f"invalid issue blocker: {blocker}")
+    return offset, blockers
+
+
+def publication_order(drafts, template):
+    dependencies = {item["id"]: {key for key in draft_blockers(item, template)[1]
+                                 if not key.startswith("#")} for item in drafts}
+    for blockers in dependencies.values():
+        unknown = blockers - dependencies.keys()
+        if unknown:
+            raise Refused(f"unknown blocker draft: {', '.join(sorted(unknown))}")
+    ordered = []
+    while dependencies:
+        ready = [draft_id for draft_id, blockers in dependencies.items() if not blockers]
+        if not ready:
+            raise Refused("cycle in draft blockers")
+        draft_id = min(ready)
+        ordered.append(draft_id)
+        del dependencies[draft_id]
+        for blockers in dependencies.values():
+            blockers.discard(draft_id)
+    return ordered
+
+
+def digest_of(value):
+    return hashlib.sha256(json_text(value).encode("utf-8")).hexdigest()
+
+
+def snapshot(repo, drafts, template):
+    core = {"repo": repo, "label": LABEL, "drafts": drafts}
+    if template is not None:
+        core["template"] = template
+        publication_order(drafts, template)
+    result = {**core, "digest": digest_of(core)}
+    if any(not key.startswith("#") for draft in drafts for key in draft_blockers(draft, template)[1]):
+        result["substitution"] = "At publish, draft IDs in the Blocked by footer become issue numbers."
+    return result
+
+
+def valid_issue_url(url, repo):
+    return isinstance(url, str) and re.fullmatch(
+        rf"https://github\.com/{re.escape(repo)}/issues/[1-9][0-9]*", url, re.IGNORECASE)
+
+
+def approved_ids(approved, repo, plan_id):
+    if not isinstance(approved, dict) or not isinstance(approved.get("drafts"), list):
+        raise Refused("invalid approved snapshot in plan.json")
+    items, template = approved["drafts"], approved.get("template")
+    if template not in (None, 2, 3):
+        raise Refused("invalid approved snapshot in plan.json")
+    ids = []
+    for item in items:
+        if (not isinstance(item, dict) or not {"id", "title", "body"} <= item.keys()
+                or not isinstance(item["id"], str) or not DRAFT_ID.fullmatch(item["id"])
+                or not isinstance(item["body"], str)):
+            raise Refused("invalid draft in approved snapshot")
+        draft = {key: value for key, value in item.items() if key != "id"}
+        if template == 3 and "issue" in draft:
+            before = draft.pop("before", None)
+            if not isinstance(before, str) or not DIGEST.fullmatch(before):
+                raise Refused("invalid before hash in approved snapshot")
+        suffix = "\n\n" + marker(plan_id, item["id"])
+        body = item["body"].removesuffix(suffix)
+        draft["body"] = body
+        if (body == item["body"] or body != body.rstrip("\r\n")
+                or not valid_draft(draft, template)):
+            raise Refused("invalid draft in approved snapshot")
+        ids.append(item["id"])
+    if not ids or ids != sorted(set(ids)) or approved != snapshot(repo, items, template):
+        raise Refused("invalid approved snapshot in plan.json")
+    edit_targets(items)
+    return ids
+
+
+def now():
+    return datetime.now(timezone.utc).strftime(TIME_FORMAT)
+
+
+def valid_time(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return datetime.strptime(value, TIME_FORMAT).strftime(TIME_FORMAT) == value
+    except ValueError:
+        return False
+
+
+def valid_record(record, ids, repo):
+    if (not isinstance(record, dict) or not RECORD_KEYS <= record.keys()
+            or not isinstance(record["id"], str) or not UUID4.fullmatch(record["id"])
+            or record["kind"] not in ("approve", "publish")
+            or not isinstance(record["digest"], str) or not DIGEST.fullmatch(record["digest"])
+            or not valid_time(record["requested"])):
+        return False
+    outcome = record["outcome"]
+    if outcome is not None and (
+            not isinstance(outcome, dict) or outcome.keys() != {"result", "at", "detail"}
+            or not isinstance(outcome["result"], str) or not outcome["result"]
+            or not valid_time(outcome["at"]) or not isinstance(outcome["detail"], str)):
+        return False
+    extra = record.keys() - RECORD_KEYS
+    if record["kind"] == "approve":
+        return not extra
+    published = record.get("published", {})
+    retries = record.get("retries", 1)
+    return (extra <= PUBLISH_EXTRA and isinstance(published, dict)
+            and all(d in ids and valid_issue_url(url, repo)
+                    for d, url in published.items())
+            and type(retries) is int and retries > 0
+            and isinstance(record.get("last_error", ""), str))
+
+
+def open_records(state):
+    return [record for record in state.get("history", [])
+            if record["kind"] == "publish" and record["outcome"] is None]
+
+
+def load_plan(folder, plan_id):
+    state = folder.read_json("plan.json")
+    if (not isinstance(state, dict)
+            or state.keys() - {"history"} != PLAN_KEYS
+            or state["id"] != plan_id or not valid_repo(state["repo"])):
+        raise Refused("invalid plan.json")
+
+    approved, repo = state["approved"], state["repo"]
+    ids = [] if approved is None else approved_ids(approved, repo, plan_id)
+    pending, published = state["pending"], state["published"]
+    if (not isinstance(published, dict)
+            or any(d not in ids or not valid_issue_url(url, repo) for d, url in published.items())
+            or (pending is not None and (pending not in ids or pending in published))):
+        raise Refused("invalid publication state in plan.json")
+    history = state.get("history", [])
+    if (not isinstance(history, list)
+            or not all(valid_record(record, ids, repo) for record in history)):
+        raise Refused("invalid history in plan.json")
+    unsettled = open_records(state)
+    if unsettled and (len(unsettled) > 1 or approved is None
+                      or unsettled[0]["digest"] != approved["digest"]):
+        # The batch is frozen while a publication is open, so this can't happen by itself.
+        raise Refused("invalid publication state in plan.json: an open publish record does not "
+                      "match the approved batch. Stop and ask the owner.")
+    return state
+
+
+def add_record(state, kind, digest):
+    record = {"id": uuid.uuid4().hex, "kind": kind, "digest": digest,
+              "requested": now(), "outcome": None}
+    state.setdefault("history", []).append(record)
+    return record
+
+
+def close(record, result, detail=""):
+    record["outcome"] = {"result": result, "at": now(), "detail": detail}
+
+
+def read_drafts(folder, plan_id, template):
+    if not folder.read("brief.md").strip():
+        raise Refused("write a nonblank brief first")
+    drafts = []
+    if folder.mode("drafts") is not None:
+        with folder.open_dir("drafts") as directory:
+            for name in directory.names():
+                if not name.endswith(".json"):
+                    continue
+                draft_id = name[:-5]
+                draft = directory.read_json(name)
+                if not DRAFT_ID.fullmatch(draft_id) or not valid_draft(draft, template):
+                    raise Refused(f"invalid draft {name}")
+                body = draft["body"].rstrip("\r\n") + "\n\n" + marker(plan_id, draft_id)
+                drafts.append({**draft, "id": draft_id, "body": body})
+    if not drafts:
+        raise Refused("write at least one draft first")
+    return drafts
+
+
+def gh_json(*args, payload=None):
+    argv = [os.environ.get("FACTORY_GH", "gh"), "api", *args]
+    options = {"stdin": subprocess.DEVNULL} if payload is None else {"input": json_text(payload)}
+    result = subprocess.run(argv, capture_output=True, encoding="utf-8", **options)
+    if result.returncode:
+        detail = result.stderr.strip()
+        raise Refused(f"gh api failed ({result.returncode})" + (f": {detail}" if detail else ""))
+    return json_load(result.stdout)
+
+
+def issue_url(issue, repo):
+    url = issue.get("html_url") if isinstance(issue, dict) and "pull_request" not in issue else None
+    if not valid_issue_url(url, repo):
+        raise Refused(f"GitHub did not return a valid issue URL for {repo}")
+    return url
+
+
+def issue_image(issue):
+    if (not isinstance(issue.get("title"), str) or "body" not in issue
+            or (issue["body"] is not None and not isinstance(issue["body"], str))):
+        raise Refused("invalid issue title or body from GitHub")
+    return {"title": issue["title"], "body": issue["body"]}
+
+
+def issue_endpoint(repo, number):
+    return f"repos/{repo}/issues/{number}"
+
+
+def target_url(issue, repo, number):
+    url = issue_url(issue, repo)
+    if url.rsplit("/", 1)[-1] != str(number):
+        raise Refused(f"GitHub did not return issue #{number} for {repo}")
+    return url
+
+
+def get_issue(repo, number):
+    issue = gh_json(issue_endpoint(repo, number))
+    url = target_url(issue, repo, number)
+    return issue_image(issue), url
+
+
+def list_issues(repo, status):
+    pages = gh_json("--paginate", "--slurp", f"repos/{repo}/issues?state={status}&per_page=100")
+    if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+        raise Refused("invalid paginated issue list from GitHub")
+    for page in pages:
+        for issue in page:
+            if not isinstance(issue, dict):
+                raise Refused("invalid issue object in GitHub issue list")
+            if "pull_request" in issue:
+                continue
+            if "body" not in issue or (issue["body"] is not None and not isinstance(issue["body"], str)):
+                raise Refused("invalid issue body in GitHub issue list")
+            yield issue
+
+
+def edit_targets(drafts):
+    targets = {}
+    for draft in drafts:
+        if "issue" in draft:
+            target = f"#{draft['issue']}"
+            if target in targets:
+                raise Refused(f"multiple drafts edit issue {target}")
+            targets[target] = draft["id"]
+    return targets
+
+
+def reject_cycles(graph, starts):
+    visited = set()
+    for start in starts:
+        if start in visited:
+            continue
+        path = {start: 0}
+        stack = [(start, iter(graph[start]))]
+        while stack:
+            node, edges = stack[-1]
+            blocker = next(edges, None)
+            if blocker is None:
+                visited.add(node)
+                del path[node]
+                stack.pop()
+            elif blocker in path:
+                cycle = [key for key, _ in stack[path[blocker]:]] + [blocker]
+                raise Refused(f"blocker cycle: {' → '.join(cycle)}")
+            elif blocker in graph and blocker not in visited:
+                path[blocker] = len(stack)
+                stack.append((blocker, iter(graph[blocker])))
+
+
+def preview(folder, state):
+    repo = state["repo"]
+    drafts = read_drafts(folder, state["id"], 3)
+    targets = edit_targets(drafts)
+    edges = {item["id"]: draft_blockers(item, 3)[1] for item in drafts}
+    # Refer to an amended issue by its draft ID throughout the graph.
+    issues = []
+    for issue in list_issues(repo, "open"):
+        number = issue.get("number")
+        if not issue_number(number):
+            raise Refused("invalid issue number in GitHub issue list")
+        issues.append({"number": number, **issue_image(issue)})
+        key = f"#{number}"
+        if key not in targets:
+            edges[key] = blocked_footer(issue["body"], ISSUE_REF.pattern)[1]
+    graph = {key: [targets.get(blocker, blocker) for blocker in blockers]
+             for key, blockers in edges.items()}
+    reject_cycles(graph, (draft["id"] for draft in drafts))
+    try:
+        reject_cycles(graph, graph)
+    except Refused as error:
+        print(f"Warning: existing {error}", file=sys.stderr)
+
+    open_numbers = {f"#{issue['number']}" for issue in issues}
+    issue_refs = {key for draft in drafts for key in edges[draft["id"]] if key.startswith("#")}
+    current_bodies, images = {}, {}
+    for draft in drafts:
+        if "issue" in draft:
+            image, _ = get_issue(repo, draft["issue"])
+            draft["before"] = digest_of(image)
+            current_bodies[draft["id"]] = image["body"]
+            images[draft["id"]] = image
+    for key in sorted(issue_refs - open_numbers - targets.keys()):
+        get_issue(repo, key[1:])
+
+    current = snapshot(repo, drafts, 3)
+    with folder.open_dir("context", create=True) as context:
+        context.write_json("issues.json", issues)
+    folder.write_json("preview.json", current)
+    if not current_bodies:
+        return current
+    return {**current, "current_body": current_bodies,
+            "publish": exact_edits(state, drafts, images)}
+
+
+def exact_edits(state, drafts, images):
+    """The exact PATCH payload of each edit draft, as publish would send it now."""
+    numbers = {d: "#" + url.rsplit("/", 1)[-1] for d, url in state["published"].items()}
+    numbers.update({draft["id"]: f"#{draft['issue']}" for draft in drafts if "issue" in draft})
+    result = {}
+    for draft in drafts:
+        if "issue" not in draft:
+            continue
+        image = images[draft["id"]]
+        body, unresolved = substitute(draft, 3, numbers)
+        payload = edit_payload(state["id"], draft, body, image["body"])
+        current = image["body"] or ""
+        result[draft["id"]] = {
+            "issue": draft["issue"], **payload, "final": not unresolved,
+            "unresolved_blockers": unresolved, "title_changed": payload["title"] != image["title"],
+            "changed_lines": list(difflib.unified_diff(
+                current.splitlines(), payload["body"].splitlines(), "current", "publish",
+                lineterm=""))}
+    return result
+
+
+def match_drafts(folder, state, snapshot):
+    drafts = read_drafts(folder, state["id"], snapshot.get("template"))
+    expected = [{key: value for key, value in item.items() if key != "before"}
+                for item in snapshot["drafts"]]
+    return drafts == expected
+
+
+def revision_name(draft_id):
+    return f"{draft_id}.before.json"
+
+
+def approve(folder, state, digest):
+    """Approve the previewed batch and record the decision in the same write."""
+    try:
+        result = approval(folder, state, digest)
+    except Refused as error:
+        close(add_record(state, "approve", digest), "refused", str(error))
+        folder.write_json("plan.json", state)
+        raise
+    close(add_record(state, "approve", digest), result)
+    folder.write_json("plan.json", state)
+
+
+def approval(folder, state, digest):
+    changed = "preview digest changed; preview the batch again"
+    approved = state["approved"]
+    if approved is not None and approved["digest"] == digest:
+        current = approved
+    else:
+        if folder.mode("preview.json") is None:
+            raise Refused(changed)
+        current = folder.read_json("preview.json")
+        approved_ids(current, state["repo"], state["id"])
+    if current["digest"] != digest or not match_drafts(folder, state, current):
+        raise Refused(changed)
+    if state["pending"] is not None or state["published"]:
+        if current != approved:
+            raise Refused("batch is frozen because publication has started")
+        return "unchanged"
+
+    images = {}
+    for draft in current["drafts"]:
+        if "issue" in draft:
+            number = draft["issue"]
+            image, _ = get_issue(state["repo"], number)
+            if digest_of(image) != draft["before"]:
+                raise Refused(f"issue #{number} changed since preview; preview again")
+            images[draft["id"]] = image
+    if images:
+        with folder.open_dir("revisions", create=True) as revisions:
+            for draft_id, image in images.items():
+                revisions.write_json(revision_name(draft_id), image)
+    if current == approved:
+        return "unchanged"
+    state["approved"] = current
+    return "approved"
+
+
+def reconcile(state, draft_id):
+    repo = state["repo"]
+    line = marker(state["id"], draft_id)
+    matches = [issue for issue in list_issues(repo, "all")
+               if line in re.split(r"\r\n|\r|\n", issue["body"] or "")]
+    if len(matches) > 1:
+        raise Refused(f"multiple GitHub issues have marker {line}")
+    return issue_url(matches[0], repo) if matches else None
+
+
+def unresolved(state, draft_id):
+    return Refused(f"pending draft {draft_id} has no match in {state['repo']}; "
+                   f"investigate marker {marker(state['id'], draft_id)} before proceeding")
+
+
+def substitute(draft, template, numbers):
+    """Replace footer draft IDs found in numbers; return (body, IDs left unresolved)."""
+    body = draft["body"]
+    offset, blockers = draft_blockers(draft, template)
+    if not any(not key.startswith("#") for key in blockers):
+        return body, []
+    unresolved = [key for key in blockers if not key.startswith("#") and key not in numbers]
+    footer = "Blocked by: " + ", ".join(numbers.get(key, key) for key in blockers)
+    end = offset + len("Blocked by: " + ", ".join(blockers))
+    return body[:offset] + footer + body[end:], unresolved
+
+
+def render_body(draft, state, template):
+    numbers = {d: "#" + url.rsplit("/", 1)[-1] for d, url in state["published"].items()}
+    body, unresolved = substitute(draft, template, numbers)
+    if unresolved:
+        raise Refused(f"draft {draft['id']} is missing a published blocker")
+    return body
+
+
+class Journal:
+    """This publish call's history record, kept in the same plan.json writes as publication.
+
+    An open record from an earlier call (a dead process or a write that may be in flight) is
+    reused. Otherwise the record is added with the first plan.json write, which comes before
+    the first GitHub write.
+    """
+
+    def __init__(self, folder, state):
+        self.folder, self.state = folder, state
+        self.ids = [draft["id"] for draft in state["approved"]["drafts"]]
+        unsettled = open_records(state)
+        self.record = unsettled[0] if unsettled else None
+        if self.record is not None:
+            self.record["retries"] = self.record.get("retries", 0) + 1
+
+    def done(self):
+        return all(draft_id in self.state["published"] for draft_id in self.ids)
+
+    def save(self):
+        if self.record is None:
+            self.record = add_record(self.state, "publish", self.state["approved"]["digest"])
+        if self.done():
+            self.record["published"] = dict(self.state["published"])
+            close(self.record, "published")
+        self.folder.write_json("plan.json", self.state)
+
+    def set_pending(self, draft_id):
+        if self.state["pending"] != draft_id or self.record is None:
+            self.state["pending"] = draft_id
+            self.save()
+
+    def finish(self):
+        if self.record is not None and self.record["outcome"] is None:
+            self.save()
+
+    def refused(self, message):
+        if self.record is None:
+            self.record = add_record(self.state, "publish", self.state["approved"]["digest"])
+        if self.state["pending"] is None:
+            # No GitHub write can be in flight: the outcome is known.
+            self.record["published"] = dict(self.state["published"])
+            close(self.record, "failed", message)
+        else:
+            self.record["last_error"] = message
+        self.folder.write_json("plan.json", self.state)
+
+
+def edit_payload(plan_id, draft, body, before_body):
+    """Keep the live body's factory marker lines below the new body, own marker last."""
+    plan_marker = marker(plan_id, draft["id"])
+    markers = [line for line in (before_body or "").splitlines()
+               if line.strip() != plan_marker and FACTORY_MARKER.fullmatch(line.strip())]
+    prefix = body.removesuffix("\n\n" + plan_marker)
+    return {"title": draft["title"], "body": prefix + "\n\n" + "\n".join([*markers, plan_marker])}
+
+
+def publish_edit(journal, state, draft, body, before):
+    payload = edit_payload(state["id"], draft, body, before["body"])
+    repo, number = state["repo"], draft["issue"]
+    live, url = get_issue(repo, number)
+    if live == payload:
+        return url
+    conflict = f"issue #{number} changed outside this plan since approval"
+    if digest_of(live) != draft["before"]:
+        raise Refused(conflict)
+
+    # GitHub has no conditional issue PATCH, so a change between this GET
+    # and the PATCH can still race with publication.
+    live, _ = get_issue(repo, number)
+    if digest_of(live) != draft["before"]:
+        raise Refused(conflict)
+    journal.set_pending(draft["id"])
+    issue = gh_json("--method", "PATCH", issue_endpoint(repo, number), "--input", "-", payload=payload)
+    return target_url(issue, repo, number)
+
+
+def load_revisions(folder, drafts, published):
+    edits = [draft for draft in drafts if "issue" in draft and draft["id"] not in published]
+    images = {}
+    if edits:
+        with folder.open_dir("revisions") as revisions:
+            for draft in edits:
+                draft_id = draft["id"]
+                image = revisions.read_json(revision_name(draft_id))
+                if digest_of(image) != draft["before"]:
+                    raise Refused(f"before-image for {draft_id} does not match the approved batch")
+                images[draft_id] = image
+    return images
+
+
+def publish(folder, state):
+    approved = state["approved"]
+    if approved is None or not match_drafts(folder, state, approved):
+        raise Refused("current preview does not match an approved batch")
+
+    # Resolve an outstanding submission before considering any further one.
+    pending = state["pending"]
+    drafts = {draft["id"]: draft for draft in approved["drafts"]}
+    template = approved.get("template")
+    ordered = publication_order(approved["drafts"], template) if template else list(drafts)
+    images = load_revisions(folder, approved["drafts"], state["published"])
+    if pending:
+        ordered.remove(pending)
+        ordered.insert(0, pending)
+    journal = Journal(folder, state)
+    try:
+        publish_drafts(journal, state, drafts, ordered, template, images)
+    except Refused as error:
+        journal.refused(str(error))
+        raise
+    journal.finish()
+    print(json_text(state["published"]))
+
+
+def publish_drafts(journal, state, drafts, ordered, template, images):
+    queue_label_ready = False
+    for draft_id in ordered:
+        draft = drafts[draft_id]
+        if draft_id in state["published"]:
+            continue
+        if "issue" in draft:
+            body = render_body(draft, state, template)
+            url = publish_edit(journal, state, draft, body, images[draft_id])
+        else:
+            url = reconcile(state, draft_id)
+        if url is None:
+            if state["pending"] is not None:
+                raise unresolved(state, draft_id)
+            body = render_body(draft, state, template)
+            payload = {"title": draft["title"], "body": body, "labels": [LABEL]}
+            if not queue_label_ready:
+                ensure_label(gh_json, state["repo"], LABEL)
+                queue_label_ready = True
+            journal.set_pending(draft_id)
+            try:
+                issue = gh_json("--method", "POST", f"repos/{state['repo']}/issues",
+                                "--input", "-", payload=payload)
+                url = issue_url(issue, state["repo"])
+            except (OSError, ValueError, Refused) as error:
+                try:
+                    url = reconcile(state, draft_id)
+                except (OSError, ValueError, Refused) as lookup_error:
+                    raise Refused(f"submission failed for {draft_id}: {error}; "
+                                  f"reconciliation failed: {lookup_error}") from None
+                if url is None:
+                    raise Refused(f"{unresolved(state, draft_id)} (POST failed: {error})") from None
+        state["published"][draft_id] = url
+        state["pending"] = None
+        journal.save()
+
+
+def inputs_digest(folder):
+    """The digest of the brief and drafts a batch review read (same as factory/bin/batch-review)."""
+    drafts = {}
+    with folder.open_dir("drafts") as directory:
+        for name in directory.names():
+            if name.endswith(".json"):
+                drafts[name] = directory.read_json(name)
+    return digest_of({"brief": folder.read("brief.md"), "drafts": drafts})
+
+
+def latest_review(folder):
+    numbers = [int(match.group(1)) for match in map(REVIEW.fullmatch, folder.names()) if match]
+    if not numbers:
+        return None
+    number = max(numbers)
+    try:
+        lines = folder.read(f"review-{number}.md").strip().splitlines()
+    except (OSError, ValueError, Refused):
+        lines = []
+    verdict = VERDICTS.get(lines[0].strip()) if lines else None
+    changed = None
+    try:
+        sidecar = folder.read_json(f"review-{number}.json")
+    except (OSError, ValueError, Refused):
+        sidecar = None
+    if (isinstance(sidecar, dict) and sidecar.get("number") == number
+            and isinstance(sidecar.get("inputs"), str)):
+        try:
+            changed = inputs_digest(folder) != sidecar["inputs"]
+        except (OSError, ValueError, Refused):
+            changed = True
+    return {"number": number, "verdict": verdict, "drafts_changed_since": changed}
+
+
+def status(folder, state):
+    """The plan's state from its files, read without the plan lock (all are replaced atomically)."""
+    approved, published, pending = state["approved"], state["published"], state["pending"]
+    brief = folder.mode("brief.md") is not None and folder.read("brief.md").strip()
+    names = []
+    if folder.mode("drafts") is not None:
+        with folder.open_dir("drafts") as directory:
+            names = [name[:-5] for name in directory.names() if name.endswith(".json")]
+    approval = None
+    if approved is not None:
+        try:
+            current = bool(brief and names) and match_drafts(folder, state, approved)
+        except (OSError, ValueError, Refused):
+            current = False
+        approval = {"digest": approved["digest"],
+                    "drafts": [draft["id"] for draft in approved["drafts"]], "current": current}
+    if approved is not None and all(draft_id in published for draft_id in approval["drafts"]):
+        step = "published"
+    elif pending is not None or published:
+        step = "publishing"
+    elif not brief:
+        step = "brief"
+    elif not names:
+        step = "drafts"
+    elif approval is None or not approval["current"]:
+        step = "preview"
+    else:
+        step = "approved"
+    return {"plan": state["id"], "repo": state["repo"], "step": step, "drafts": names,
+            "approval": approval, "pending": pending, "issues": published,
+            "batch_review": latest_review(folder), "history": state.get("history", [])}
+
+
+def input_text():
+    try:
+        return sys.stdin.buffer.read().decode("utf-8")
+    except UnicodeError as error:
+        raise BadInput(f"stdin must be UTF-8: {error}") from None
+
+
+def draft_input():
+    try:
+        draft = json_load(input_text())
+        json_text(draft).encode("utf-8")
+    except ValueError as error:
+        raise BadInput(f"invalid draft JSON: {error}") from None
+    if not valid_draft(draft, 3):
+        raise BadInput("draft needs a nonblank single-line title and nonblank body, "
+                       "without reserved markers, and an optional positive integer issue number")
+    return draft
+
+
+def main(argv):
+    arity = {"init": 1, "brief": 1, "draft": 2, "preview": 1, "approve": 2, "publish": 1,
+             "status": 1}
+    if not argv or arity.get(argv[0]) != len(argv) - 1:
+        raise BadInput(__doc__.strip())
+    command, argument, *extra = argv
+    if command == "init":
+        if not valid_repo(argument):
+            raise BadInput("expected a repository in OWNER/REPO form")
+        plan_id = uuid.uuid4().hex
+        with open_factory(FACTORY) as factory, factory.open_dir("plans", create=True) as plans:
+            plans.create_record("plan.json", {"id": plan_id, "repo": argument,
+                                             "approved": None, "pending": None, "published": {}})
+        print(plan_id)
+        return
+    if not UUID4.fullmatch(argument):
+        raise BadInput("expected a lowercase UUID4 plan ID")
+    if command == "draft" and not DRAFT_ID.fullmatch(extra[0]):
+        raise BadInput("expected draft ID d followed by three digits")
+    if command == "approve" and not DIGEST.fullmatch(extra[0]):
+        raise BadInput("expected a lowercase SHA-256 digest")
+    if command in {"approve", "publish"} and HOSTED in os.environ:
+        raise Refused(f"{HOSTED} is set: this session is hosted by another app; "
+                      "approve and publish from a terminal session")
+
+    if command == "draft":
+        draft = draft_input()
+    elif command == "brief":
+        brief = input_text()
+        if not brief.strip():
+            raise BadInput("brief must have nonblank Markdown")
+
+    if command == "status":
+        with open_factory(FACTORY) as factory, factory.open_dir("plans") as plans:
+            with plans.open_dir(argument) as folder:
+                print(json_text(status(folder, load_plan(folder, argument))))
+        return
+
+    with open_factory(FACTORY) as factory, factory.open_dir("plans") as plans:
+        with plans.open_dir(argument) as folder, folder.lock():
+            state = load_plan(folder, argument)
+            if command in {"brief", "draft"}:
+                if state["pending"] is not None or state["published"]:
+                    raise Refused("batch is frozen because publication has started")
+                if command == "brief":
+                    folder.write("brief.md", brief)
+                else:
+                    with folder.open_dir("drafts", create=True) as drafts:
+                        drafts.write_json(f"{extra[0]}.json", draft)
+                return
+
+            if command == "preview":
+                print(json_text(preview(folder, state)))
+            elif command == "approve":
+                approve(folder, state, extra[0])
+            else:
+                publish(folder, state)
+
+
+if __name__ == "__main__":
+    cli("plan", main)

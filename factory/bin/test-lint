@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Find tests without assertions in files changed since a base commit."""
+
+import argparse
+import ast
+import os
+import re
+import subprocess
+import tokenize
+from pathlib import Path
+
+EXCLUDED = {".git", "node_modules", ".venv", ".worktrees", "dist", "build", "coverage", "factory"}
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+ASSERTION_NAME = re.compile(r"assert|expect|verify|check|fail|raises|should", re.IGNORECASE)
+
+JS_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
+JS_TEST_DIRS = {"test", "tests", "__tests__", "e2e"}
+JS_IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+# Tokenize comments and literals as units so their contents cannot count as
+# assertions or interfere with matching the bounds of a test call.
+JS_TOKEN = re.compile(
+    r"""(?P<ignore>\s+|//[^\n]*|/\*[\s\S]*?\*/)|"""
+    r"""(?P<string>"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60)|"""
+    r"""(?P<regex>/(?:\\.|[^/\\[\n]|\[(?:\\.|[^\]\\\n])*\])+/[a-z]*)|"""
+    r"""[A-Za-z_$][\w$]*|=>|[^\s]"""
+)
+REGEX_PREDECESSORS = {"", "(", "[", "{", ",", ":", "=", "=>", ";", "!", "?", "return", "throw"}
+JS_DELIMITERS = {"(": ")", "[": "]", "{": "}"}
+
+
+def git_paths(*args):
+    result = subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
+    return {Path(name) for name in os.fsdecode(result.stdout).split("\0") if name}
+
+
+def changed_files(base):
+    paths = git_paths("diff", "--name-only", "-z", "--no-ext-diff", base, "--")
+    paths |= git_paths("ls-files", "--others", "--exclude-standard", "-z")
+    return sorted(p for p in paths if not EXCLUDED.intersection(p.parts[:-1]) and p.is_file())
+
+
+def python_functions(tree):
+    return [node for node in ast.walk(tree) if isinstance(node, FUNCTIONS)]
+
+
+def python_assertions(fn):
+    """Return whether the function asserts directly, and which calls it makes."""
+    names = set()
+    pending = list(fn.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Assert):
+            return True, names
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                names.add(node.func.id)
+            elif isinstance(node.func, ast.Attribute):
+                names.add(node.func.attr)
+        if not isinstance(node, (*FUNCTIONS, ast.ClassDef, ast.Lambda)):
+            pending.extend(ast.iter_child_nodes(node))
+    return any(ASSERTION_NAME.search(name) for name in names), names
+
+
+def parse_python(path):
+    with tokenize.open(path) as stream:
+        return python_functions(ast.parse(stream.read(), filename=str(path)))
+
+
+def shared_asserting_helpers():
+    names = set()
+    for directory, dirs, files in os.walk("tests"):
+        dirs[:] = [d for d in dirs if d not in EXCLUDED]
+        for filename in files:
+            if not filename.endswith(".py"):
+                continue
+            try:
+                functions = parse_python(Path(directory) / filename)
+            except (SyntaxError, OSError, ValueError):
+                # A changed test file is parsed separately and reports its error.
+                continue
+            names.update(fn.name for fn in functions if python_assertions(fn)[0])
+    return names
+
+
+def python_failures(path, shared):
+    functions = [(fn, *python_assertions(fn)) for fn in parse_python(path)]
+    helpers = shared | {fn.name for fn, direct, _ in functions if direct}
+    for fn, direct, calls in functions:
+        if fn.name.startswith("test") and not direct and not calls.intersection(helpers):
+            yield fn.lineno, fn.name
+
+
+def js_tokens(source):
+    tokens, lines = [], []
+    previous = ""
+    offset, line = 0, 1
+    while offset < len(source):
+        match = JS_TOKEN.match(source, offset)
+        token = match[0]
+        end = match.end()
+        if match.lastgroup != "ignore":
+            if match.lastgroup == "regex" and previous not in REGEX_PREDECESSORS:
+                # Slash after an expression is division.
+                token, end = "/", offset + 1
+            tokens.append(token)
+            lines.append(line)
+            previous = token
+        line += source.count("\n", offset, end)
+        offset = end
+    return tokens, lines
+
+
+def js_pairs(tokens):
+    """Map each opening delimiter to its closing token."""
+    pending, pairs = [], {}
+    for i, token in enumerate(tokens):
+        if token in JS_DELIMITERS:
+            pending.append(i)
+        elif pending and token == JS_DELIMITERS[tokens[pending[-1]]]:
+            pairs[pending.pop()] = i
+    return pairs
+
+
+def js_args(tokens, pairs, start, end):
+    args = []
+    first, i = start, start
+    while i < end:
+        if tokens[i] == ",":
+            args.append((first, i))
+            first = i + 1
+        i = pairs.get(i, i) + 1
+    return args + [(first, end)]
+
+
+def js_asserts(tokens, pairs, start, end):
+    for i in range(start, end):
+        if tokens[i:i + 3] == [".", "should", "."]:
+            return True
+        if tokens[i] == "expect":
+            if tokens[i + 1:i + 2] != ["("] or i + 1 not in pairs:
+                continue
+            j = pairs[i + 1] + 1
+            if tokens[j:j + 1] != ["."]:
+                continue
+        elif tokens[i] == "assert":
+            j = i + 1
+        else:
+            continue
+        while j + 1 < end and tokens[j] == "." and JS_IDENT.fullmatch(tokens[j + 1]):
+            j += 2
+        if j < end and tokens[j] == "(":
+            return True
+    return False
+
+
+def js_failures(path):
+    tokens, lines = js_tokens(path.read_text(encoding="utf-8-sig"))
+    pairs = js_pairs(tokens)
+    for i, token in enumerate(tokens):
+        if token not in ("it", "test") or (i and tokens[i - 1] in (".", "function")):
+            continue
+        opening = i + 1
+        if tokens[opening:opening + 2] in ([".", "only"], [".", "skip"], [".", "concurrent"]):
+            opening += 2
+        if tokens[opening:opening + 3] == [".", "each", "("]:
+            table_end = pairs.get(opening + 2)
+            if table_end is None:
+                continue
+            opening = table_end + 1
+        if tokens[opening:opening + 1] != ["("] or opening not in pairs:
+            continue
+        args = js_args(tokens, pairs, opening + 1, pairs[opening])
+        if len(args) < 2:
+            continue
+        start, end = args[1]
+        if not js_asserts(tokens, pairs, start, end):
+            title = tokens[opening + 1]
+            if title[:1] in ("'", '"', "\x60") and title[-1] == title[0]:
+                title = title[1:-1].split("\n", 1)[0]
+            yield lines[i], title
+
+
+def test_language(path):
+    if path.suffix == ".py" and (path.name.startswith("test_") or path.stem.endswith("_test")):
+        return "python"
+    if path.suffix in JS_SUFFIXES and (
+        path.stem.endswith((".test", ".spec")) or JS_TEST_DIRS.intersection(path.parts[:-1])
+    ):
+        return "js"
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", help="lint test files changed since this commit")
+    args = parser.parse_args()
+    if not args.base:
+        return 0
+    try:
+        files = changed_files(args.base)
+    except (OSError, subprocess.CalledProcessError):
+        print("test-lint: could not list files changed since the base")
+        return 1
+    failed = False
+    python_helpers = None
+    for path in files:
+        language = test_language(path)
+        if language is None:
+            continue
+        show_path = str(path) if str(path).isprintable() else ascii(str(path))
+        try:
+            if language == "python":
+                if python_helpers is None:
+                    python_helpers = shared_asserting_helpers()
+                failures = python_failures(path, python_helpers)
+            else:
+                failures = js_failures(path)
+            for line, name in failures:
+                print(f"{show_path}:{line} {name if name.isprintable() else ascii(name)}")
+                failed = True
+        except (SyntaxError, OSError, ValueError):
+            print(f"{show_path}: could not read or parse test file")
+            failed = True
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

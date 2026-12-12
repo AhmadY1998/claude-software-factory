@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""PreToolUse hook for direct Bash commands in the Claude builder lane."""
+
+import json
+import re
+import shlex
+import sys
+import tempfile
+from pathlib import Path
+from runpy import run_path
+
+sys.dont_write_bytecode = True
+BIN = Path(__file__).resolve().parent
+# Reuse the intake hook's binding to the first user message of the agent transcript.
+WORD = r"""(?:[\w@%+=:,./-]|'[^'\x00]*'|"(?:[^"\x00`$\\]|\\["\\])*")+"""
+COMMAND = re.compile(rf"[ \t]*({WORD})[ \t]+({WORD})[ \t]+&&[ \t]+({WORD}(?:[ \t]+{WORD})*)[ \t]*")
+GIT_READS = {"status", "diff", "log", "show", "rev-parse", "ls-files"}
+PROJECT_TOOLS = {"pytest", "ruff", "mypy", "make", "agent-browser", "lsof", ".venv/bin/pip"}
+PYTHON_MODULES = {"unittest", "pytest", "venv", "pip", "compileall", "ruff", "mypy"}
+PR_BODY_OPTIONS = {"--body", "--body-file"}
+PR_EDIT_OPTIONS = PR_BODY_OPTIONS | {"--title"}
+
+
+def options(args, flags, valued):
+    """Parse the documented options, rejecting ambiguous or repeated ones."""
+    result = {}
+    while args:
+        option, equals, value = args.pop(0).partition("=")
+        if option in result:
+            raise ValueError(f"repeated option {option}")
+        if option in flags and not equals:
+            result[option] = True
+        elif option in valued and (equals or args):
+            result[option] = value if equals else args.pop(0)
+        else:
+            raise ValueError("unsupported option")
+    return result
+
+
+def check_git(args):
+    action, *rest = args
+    if action in GIT_READS or (action == "branch" and rest == ["--show-current"]):
+        return
+    if action == "add":
+        paths = rest[1:] if rest[:1] == ["--"] else rest
+        if paths and all(path and not path.startswith(("-", ":"))
+                         and Path(path).parts and ".." not in Path(path).parts
+                         for path in paths):
+            return
+    if action == "commit":
+        options(rest, {"--amend", "--no-edit", "--quiet", "-q", "--allow-empty"},
+                {"-m", "--message", "-F", "--file"})
+        return
+    raise ValueError("use a documented Git command and publish only through factory/bin/job push")
+
+
+def check_project(command, args, worktree):
+    if command in PROJECT_TOOLS:
+        return True
+    if command == "npm":
+        return bool(args and args[0] in {"ci", "install", "run", "test", "start"})
+    if command == "node" and args and not args[0].startswith("-"):
+        script = Path(args[0])
+        if script.is_absolute() or not args[0].endswith((".js", ".mjs", ".cjs")):
+            return False
+        resolved = (worktree / script).resolve(strict=True)
+        return resolved.is_relative_to(worktree) and resolved.is_file()
+    if command == "kill":
+        return len(args) == 1 and re.fullmatch(r"[1-9][0-9]*", args[0]) is not None
+    if command == "mktemp":
+        return not args
+    if command == "rm" and args[:1] == ["--"] and len(args) == 2:
+        path = Path(args[1])
+        return path.is_absolute() and path.resolve().parent == Path(tempfile.gettempdir()).resolve()
+    if command in {"python", "python3", ".venv/bin/python"}:
+        while args and args[0] in {"-B", "-I", "-Xdev"}:
+            args = args[1:]
+        return bool(args and (args[0] == "--version" or re.fullmatch(r"[\w./-]+\.py", args[0])
+                              or (len(args) >= 2 and args[0] == "-m" and args[1] in PYTHON_MODULES)))
+    if command in {"bash", "sh"} and args and not args[0].startswith("-"):
+        script = (worktree / args[0]).resolve()
+        return script == BIN.parent / "checks.sh" or (script.is_file() and script.is_relative_to(worktree))
+    return False
+
+
+def trusted_lookup(args):
+    if len(args) < 3 or args[0] != "lookup" or any(arg.startswith("-") for arg in args):
+        return False
+    _, kind, *words = args
+    if kind == "stack":
+        stack, *words = words
+        if not re.fullmatch(r"[a-z0-9-]+", stack):
+            return False
+    elif kind not in {"ux", "icons"}:
+        return False
+    return bool(words) and all(word.strip() for word in words)
+
+
+def check_pr(args, branch, job):
+    action, *rest = args
+    if action == "create":
+        fields = options(rest, {"--draft"}, PR_EDIT_OPTIONS | {"--base", "--head"})
+        if (fields.get("--draft") and fields.get("--head") == branch
+                and fields.get("--base") == job.get("base_branch") and fields.get("--base")
+                and fields.get("--title") and len(PR_BODY_OPTIONS.intersection(fields)) == 1
+                and all(value is True or value.strip() for value in fields.values())):
+            return
+        raise ValueError("gh pr create requires --draft, the bound --head and --base, a title and one body option")
+
+    pr = job.get("pr")
+    targets = {branch}
+    if type(pr) is int and pr > 0:
+        targets.add(str(pr))
+    if not rest or rest[0] not in targets:
+        raise ValueError("use the bound job branch or its recorded PR number")
+    if action == "view":
+        fields = options(rest[1:], set(), {"--json"})
+        if all(value.strip() for value in fields.values()):
+            return
+    elif action == "edit":
+        fields = options(rest[1:], set(), PR_EDIT_OPTIONS)
+        if (fields and all(value.strip() for value in fields.values())
+                and len(PR_BODY_OPTIONS.intersection(fields)) <= 1):
+            return
+    raise ValueError("use the documented gh pr options with nonempty values")
+
+
+def check_bash(command, job_id, job_dir, worktree):
+    match = COMMAND.fullmatch(command)
+    if not match or shlex.split(match[1]) != ["cd"] or shlex.split(match[2]) != [str(worktree)]:
+        raise ValueError("start with cd to the bound worktree and run one documented command")
+    executable, *args = shlex.split(match[3])
+    if executable == "git":
+        check_git(args)
+    elif executable == str(BIN / "job") and args == ["push", job_id]:
+        return
+    elif executable == str(BIN / "skill-path"):
+        return
+    elif executable == str(BIN / "uiux") and trusted_lookup(args):
+        return
+    elif executable == "gh" and args[:2] in (["pr", "create"], ["pr", "view"], ["pr", "edit"]):
+        with (job_dir / "job.json").open(encoding="utf-8") as job_file:
+            check_pr(args[1:], f"factory/{job_id}", json.load(job_file))
+    elif not check_project(executable, args, worktree):
+        raise ValueError("unsupported builder command")
+
+
+def main():
+    try:
+        event = json.load(sys.stdin)
+        if (event["hook_event_name"] != "PreToolUse" or event["tool_name"] != "Bash"
+                or event.get("agent_type", "builder") != "builder"):
+            raise ValueError("expected a builder Bash PreToolUse event")
+        bind_job = run_path(str(BIN / "intake-guard"))["bind_job"]
+        job_id, job_dir, worktree = bind_job(event)
+        check_bash(event["tool_input"]["command"], job_id, job_dir, worktree)
+    except Exception as error:
+        print(f"Blocked: builder guard: {error}.", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

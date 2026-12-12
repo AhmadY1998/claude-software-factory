@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""Serve the local factory dashboard and relay operator actions to job."""
+
+import argparse
+import errno
+import fcntl
+import hmac
+import http.client
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import warnings
+import webbrowser
+from contextlib import contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+import _owner
+from _owner import DASHBOARD_CLAUDE, approval_required
+from _state import JOB_ID, UUID4, Refused, json_load, open_factory
+
+FACTORY = Path(__file__).resolve().parents[1]
+ACTIONS = {"merge": "approve", "feedback": "feedback", "reject": "reject", "answer": "answer"}
+STORES = {"jobs": (JOB_ID, "job.json"), "runs": (UUID4, "run.json")}
+JOB_FILES = re.compile(r"(job\.json|(?:issue|intake|debate|spec|build|decision|approval|rejection|feedback-[0-9]+)\.md)")
+ROUND_FILES = re.compile(r"(?:checks|review-[a-z0-9-]+|red-team)\.md")
+ACTION_ID = re.compile(r"[A-Za-z0-9_.:-]{1,160}")
+FULL_HEAD = re.compile(r"[0-9a-f]{40}")
+CLAUDE_MARKERS = {"CLAUDE_CODE_SESSION_ID", "CLAUDECODE"}
+SESSION_MARKERS = CLAUDE_MARKERS | {"FACTORY_HOSTED_SESSION"}
+MAX_BODY = 16 * 1024
+RECORDED_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+
+
+def artifact(store, parts):
+    if store == "runs":
+        return len(parts) == 1 and parts[0] in {"run.json", "retro.md"}
+    if len(parts) == 1:
+        return JOB_FILES.fullmatch(parts[0])
+    return (len(parts) == 2 and re.fullmatch(r"round-[1-9][0-9]*", parts[0])
+            and ROUND_FILES.fullmatch(parts[1]))
+
+
+class Handler(BaseHTTPRequestHandler):
+    session_markers = SESSION_MARKERS
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(15)
+
+    def reply(self, body, content_type, status=200, merge_eligible=None):
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if merge_eligible is not None:
+            self.send_header("X-Factory-Merge-Eligible", "yes" if merge_eligible else "no")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def json_reply(self, obj, status=200):
+        self.reply(json.dumps(obj), "application/json", status)
+
+    def refuse(self, status):
+        self.reply(self.responses[status][0], "text/plain; charset=utf-8", status)
+
+    def access(self, public=False):
+        port = self.server.server_port
+        if self.headers.get_all("Host") not in ([f"127.0.0.1:{port}"], [f"localhost:{port}"]):
+            self.refuse(403)
+            return False
+        if not public:
+            tokens = self.headers.get_all("X-Factory-Token", [])
+            if len(tokens) != 1 or not hmac.compare_digest(tokens[0].encode("utf-8"), self.server.token):
+                self.refuse(403)
+                return False
+        return True
+
+    def path_parts(self):
+        # Endpoints need only literal ASCII components. Reject encoded aliases.
+        if not re.fullmatch(r"/api/[A-Za-z0-9.-]+(?:/[A-Za-z0-9.-]+)*", self.path):
+            raise Refused("invalid path")
+        parts = self.path.split("/")[2:]
+        if any(part in {".", ".."} for part in parts):
+            raise Refused("invalid path")
+        return parts
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        return self.access(public=self.command == "GET" and self.path == "/")
+
+    def do_GET(self):
+        try:
+            if self.path == "/":
+                with open_factory(FACTORY) as factory:
+                    self.reply(factory.read("dashboard.html"), "text/html; charset=utf-8")
+                return
+            category, *parts = self.path_parts()
+            if category in {"activity", "card"} and len(parts) == 1:
+                job_id = parts[0]
+                self.job_state(job_id)
+                res = self.job(category, job_id)
+                if res.returncode:
+                    self.json_reply({"ok": False, "output": res.stdout + res.stderr}, 500)
+                else:
+                    self.reply(res.stdout, "application/json")
+            elif category == "usage" and not parts:
+                res = self.job("usage")
+                if res.returncode:
+                    self.refuse(500)
+                else:
+                    self.reply(res.stdout, "application/json")
+            elif category in STORES:
+                self.serve_artifact(category, parts)
+            else:
+                self.refuse(404)
+        except (Refused, ValueError, OSError):
+            self.refuse(404)
+
+    def serve_artifact(self, category, parts):
+        pattern, manifest = STORES[category]
+        with open_factory(FACTORY) as factory:
+            if not parts and factory.mode(category) is None:
+                self.json_reply([])
+                return
+            with factory.open_dir(category) as store:
+                if not parts:
+                    self.json_reply([name for name in store.names() if pattern.fullmatch(name)
+                                     and stat.S_ISDIR(store.mode(name) or 0)])
+                    return
+                record_id, *names = parts
+                if not pattern.fullmatch(record_id) or not artifact(category, names):
+                    raise Refused("invalid artifact")
+                with store.open_dir(record_id) as folder:
+                    if len(names) == 2:
+                        with folder.open_dir(names[0]) as subdir:
+                            text = subdir.read(names[1])
+                    else:
+                        text = folder.read(names[0])
+                content_type = "application/json" if names[-1] == manifest else "text/plain; charset=utf-8"
+                eligible = None
+                if (category == "jobs" and names == ["job.json"]
+                        and self.headers.get("X-Factory-Check-Merge") == "yes"):
+                    state = json_load(text)
+                    eligible = False
+                    if isinstance(state, dict) and state.get("id") == record_id:
+                        eligible = self.check_merge(state)
+                self.reply(text, content_type, merge_eligible=eligible)
+
+    def check_merge(self, state):
+        if self.merge_blocked():
+            return False
+        revision = state.get("revision")
+        if not isinstance(revision, str) or not revision:
+            return False
+        awaiting = state.get("stage") == "awaiting-merge"
+        record = state.get("merge_request" if awaiting else "escalation")
+        head = record.get("head") if isinstance(record, dict) else None
+        args = ["approve", state["id"], "--check", "--revision", revision]
+        if isinstance(head, str) and FULL_HEAD.fullmatch(head):
+            args.extend(["--head", head])
+        elif awaiting:
+            return False
+        try:
+            return self.job(*args, timeout=12).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    def job_state(self, job_id):
+        if not JOB_ID.fullmatch(job_id):
+            raise Refused("invalid job ID")
+        with open_factory(FACTORY) as factory, factory.open_dir("jobs") as jobs:
+            with jobs.open_dir(job_id) as folder:
+                state = folder.read_json("job.json")
+                if not isinstance(state, dict) or state.get("id") != job_id:
+                    raise Refused("job ID mismatch")
+                return state
+
+    def job(self, *args, text="", timeout=None):
+        env = {key: value for key, value in os.environ.items() if key not in self.session_markers}
+        if args[0] == "approve" and self.server.inside_claude:
+            env[DASHBOARD_CLAUDE] = "1"  # The CLI rechecks the policy at admission.
+        return subprocess.run([str(FACTORY / "bin" / "job"), *args], cwd=FACTORY.parent,
+                              input=text, text=True, capture_output=True, timeout=timeout, env=env)
+
+    def merge_blocked(self):
+        return self.server.inside_claude and approval_required()
+
+    def do_POST(self):
+        try:
+            kind, job_id = self.path_parts()
+            command = ACTIONS.get(kind)
+            if not command:
+                raise Refused("unknown action")
+            state = self.job_state(job_id)
+        except (OSError, ValueError, Refused):
+            self.refuse(404)
+            return
+        if kind == "merge" and self.merge_blocked():
+            self.json_reply({"ok": False, "output": "Start the dashboard outside Claude to approve a merge."}, 403)
+            return
+        if self.headers.get_content_type() != "application/json" or "Content-Type" not in self.headers:
+            self.refuse(415)
+            return
+        try:
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) != 1 or not lengths[0].isdigit() or "Transfer-Encoding" in self.headers:
+                raise ValueError("invalid Content-Length")
+            length = int(lengths[0])
+            if length > MAX_BODY:
+                self.refuse(413)
+                return
+            data = json_load(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("invalid action payload")
+            action_id, text = data["action_id"], data.get("text", "")
+            if (not isinstance(action_id, str) or not ACTION_ID.fullmatch(action_id)
+                    or not isinstance(text, str) or (kind != "merge" and not text.strip())):
+                raise ValueError("invalid action payload")
+            text.encode("utf-8")
+            args = [command, job_id]
+            revision = None
+            if "revision" in data:
+                revision = data["revision"]
+                if (not isinstance(revision, str) or not revision.strip() or len(revision) > 160
+                        or "\0" in revision):
+                    raise ValueError("invalid revision")
+                revision.encode("utf-8")
+                args.extend(["--revision", revision])
+            elif state.get("revision") or kind not in {"feedback", "reject"}:
+                raise ValueError("missing revision")
+            args.extend(["--action-id", action_id])
+            previous = (state.get("actions") or {}).get(action_id) or {}
+            if kind == "merge" and ("head" in data or state.get("stage") == "awaiting-merge"):
+                head = data.get("head")
+                if not isinstance(head, str) or not FULL_HEAD.fullmatch(head):
+                    raise ValueError("invalid head")
+                args.extend(["--head", head])
+                # Replay an override already recorded by the CLI for this exact approval.
+                if (previous.get("kind") == "approve" and previous.get("note") == "skip-checks"
+                        and previous.get("revision") == revision and previous.get("head") == head):
+                    args.append("--skip-checks")
+        except (OSError, KeyError, TypeError, ValueError):
+            self.refuse(400)
+            return
+        try:
+            result = self.job(*args, text=text if kind != "merge" else "")
+            state = self.job_state(job_id)
+            action = (state.get("actions") or {}).get(action_id) or {}
+            outcome = None
+            if (action.get("kind") == command and action.get("state") == "confirmed"
+                    and (result.returncode == 0 or previous.get("state") != "confirmed")):
+                outcome = action.get("outcome")
+            self.json_reply({"ok": result.returncode == 0, "output": result.stdout + result.stderr,
+                             "stage": state.get("stage"), "outcome": outcome})
+        except (OSError, ValueError, Refused):
+            self.json_reply({"ok": False, "output": "Could not read action result", "stage": None}, 500)
+
+
+class RecordedHandler(Handler):
+    session_markers = ()
+
+    def log_message(self, format, *args):
+        pass
+
+
+@contextmanager
+def creation_mask(mask):
+    previous = os.umask(mask)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+def registry_prefix(home, root):
+    if home == root or root in home.parents:
+        raise Refused("FACTORY_HOME must be outside the project root")
+    registry = home / "dashboards"
+    with creation_mask(0o077), suppress(FileExistsError):
+        registry.mkdir(mode=0o700, parents=True)
+    entry = registry.lstat()
+    if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.getuid():
+        raise Refused(f"Dashboard registry must be a real directory owned by this user: {registry}")
+    if stat.S_IMODE(entry.st_mode) != 0o700:
+        fd = os.open(registry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if not os.path.samestat(entry, os.fstat(fd)):
+                raise Refused(f"Dashboard registry changed: {registry}")
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+    return registry / _owner.project_key(root)
+
+
+def registry_file(path, mode):
+    def opener(name, flags):
+        with creation_mask(0o077):
+            return os.open(name, flags | os.O_NOFOLLOW, 0o600)
+
+    return open(path, mode, opener=opener)
+
+
+def try_instance_lock(instance):
+    try:
+        fcntl.flock(instance, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+@contextmanager
+def relative_socket_path(path):
+    # macOS limits sun_path to 103 bytes plus a terminator. Change cwd only
+    # during bind/connect, before any serving threads exist in this process.
+    cwd = os.getcwd()
+    os.chdir(path.parent)
+    try:
+        yield path.name
+    finally:
+        os.chdir(cwd)
+
+
+def control_read(connection):
+    with connection.makefile("rb") as stream:
+        line = stream.readline(8192)
+    if not line.endswith(b"\n"):
+        raise ValueError("incomplete dashboard control message")
+    return json_load(line)
+
+
+def control_send(connection, message):
+    connection.sendall((json.dumps(message) + "\n").encode("utf-8"))
+
+
+def control_request(prefix, op):
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(0.5)
+            with relative_socket_path(prefix.with_suffix(".sock")) as name:
+                connection.connect(name)
+            control_send(connection, {"op": op})
+            reply = control_read(connection)
+            if isinstance(reply, dict):
+                return reply
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def instance_info(prefix, root):
+    info = control_request(prefix, "info")
+    pid, port, token = (info.get(field) for field in ("pid", "port", "token"))
+    if (info.get("root") == str(root) and type(pid) is int and pid > 0
+            and type(port) is int and 1 <= port <= 65535
+            and isinstance(token, str) and RECORDED_TOKEN.fullmatch(token)):
+        return info
+    return None
+
+
+def control_loop(listener, server, info):
+    while True:
+        try:
+            connection, _ = listener.accept()
+        except OSError:
+            return
+        try:
+            with connection:
+                connection.settimeout(0.5)
+                request = control_read(connection)
+                if request == {"op": "info"}:
+                    control_send(connection, info)
+                elif request == {"op": "stop"}:
+                    control_send(connection, {"ok": True})
+                    break
+        except (OSError, ValueError, RecursionError):
+            continue
+    server.shutdown()
+
+
+def recorded_http_server(port):
+    if port is not None and not 0 <= port <= 65535:
+        raise Refused("--port must be between 0 and 65535")
+    try:
+        return ThreadingHTTPServer(("127.0.0.1", 8765 if port is None else port), RecordedHandler)
+    except OSError as error:
+        if port is not None or error.errno != errno.EADDRINUSE:
+            raise
+        return ThreadingHTTPServer(("127.0.0.1", 0), RecordedHandler)
+
+
+def exit_on_signal(signum, frame):
+    raise SystemExit(0)
+
+
+def serve_recorded(prefix, root, port, instance_fd):
+    try:
+        os.set_inheritable(instance_fd, False)
+        if not os.path.samestat(os.fstat(instance_fd), prefix.with_suffix(".instance").lstat()):
+            raise Refused("Invalid dashboard instance descriptor")
+        signal.signal(signal.SIGTERM, exit_on_signal)
+        signal.signal(signal.SIGINT, exit_on_signal)
+        path = prefix.with_suffix(".sock")
+        owns_socket_path = False
+        try:
+            with socket.socket(socket.AF_UNIX) as listener:
+                with recorded_http_server(port) as server:
+                    server.inside_claude = True
+                    token = secrets.token_urlsafe(32)
+                    server.token = token.encode("ascii")
+                    owns_socket_path = True
+                    path.unlink(missing_ok=True)
+                    with relative_socket_path(path) as name, creation_mask(0o177):
+                        listener.bind(name)
+                    listener.listen()
+                    info = dict(root=str(root), pid=os.getpid(), port=server.server_port,
+                                token=token, started=time.time())
+                    threading.Thread(target=control_loop, args=(listener, server, info),
+                                     daemon=True).start()
+                    server.serve_forever()
+        finally:
+            if owns_socket_path:
+                path.unlink(missing_ok=True)
+    finally:
+        # Closing the inherited descriptor releases the shared flock after
+        # the servers and socket pathname have been cleaned up.
+        os.close(instance_fd)
+
+
+def http_ready(port):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        connection.request("GET", "/")
+        with connection.getresponse() as response:
+            if response.status != 200:
+                return False
+            response.read()
+            return True
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def start_recorded(prefix, root, port, instance_fd):
+    log_path = prefix.with_suffix(".log")
+    command = [sys.executable, "-B", str(Path(__file__).resolve()), "serve-recorded",
+               "--instance-fd", str(instance_fd)]
+    if port is not None:
+        command.extend(["--port", str(port)])
+    with registry_file(log_path, "w+b") as log, warnings.catch_warnings():
+        warnings.simplefilter("ignore", ResourceWarning)
+        proc = subprocess.Popen(command, cwd=root, start_new_session=True, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=log, close_fds=True, pass_fds=(instance_fd,))
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    log.seek(max(0, os.fstat(log.fileno()).st_size - 4096))
+                    tail = log.read().decode("utf-8", errors="replace").strip()
+                    raise Refused(f"Dashboard failed to start; see {log_path}\n{tail}".rstrip())
+                info = instance_info(prefix, root)
+                if info and info["pid"] == proc.pid and http_ready(info["port"]):
+                    return info
+                time.sleep(0.05)
+            proc.kill()
+            raise Refused(f"Dashboard did not become ready; see {log_path}")
+        finally:
+            del proc
+
+
+def ensure_recorded(prefix, root, port):
+    info = instance_info(prefix, root)
+    if info:
+        return info
+    with registry_file(prefix.with_suffix(".instance"), "a+b") as instance:
+        if try_instance_lock(instance):
+            # Pass this open file description to the child. Close our copy
+            # after readiness without unlocking the child's copy.
+            return start_recorded(prefix, root, port, instance.fileno())
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            info = instance_info(prefix, root)
+            if info:
+                return info
+            time.sleep(0.05)
+    raise Refused(f"Dashboard instance is running but not answering; see {prefix.with_suffix('.log')}")
+
+
+def stop_recorded(prefix, root):
+    answered = (instance_info(prefix, root) is not None
+                and control_request(prefix, "stop").get("ok") is True)
+    with registry_file(prefix.with_suffix(".instance"), "a+b") as instance:
+        if not answered:
+            if not try_instance_lock(instance):
+                raise Refused("not answering")
+            prefix.with_suffix(".sock").unlink(missing_ok=True)
+            print("not running")
+            return
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if try_instance_lock(instance):
+                print("stopped")
+                return
+            time.sleep(0.05)
+    raise Refused("Dashboard did not stop")
+
+
+def recorded_main(command):
+    parser = argparse.ArgumentParser(prog=f"{Path(sys.argv[0]).name} {command}")
+    if command in {"ensure", "serve-recorded"}:
+        parser.add_argument("--port", type=int)
+    if command == "link":
+        parser.add_argument("--open", action="store_true")
+    if command == "serve-recorded":
+        parser.add_argument("--instance-fd", type=int, required=True)
+    args = parser.parse_args(sys.argv[2:])
+    try:
+        root = FACTORY.parent.resolve()
+        home = Path(_owner.factory_home()).resolve()
+        prefix = registry_prefix(home, root)
+        os.environ["FACTORY_HOME"] = str(home)
+        if command == "serve-recorded":
+            serve_recorded(prefix, root, args.port, args.instance_fd)
+            return
+        if command == "link":
+            info = instance_info(prefix, root)
+            if not info:
+                raise Refused("No recorded dashboard is running for this checkout.")
+            url = f"http://127.0.0.1:{info['port']}/#token={info['token']}"
+            if args.open:
+                opener = "open" if sys.platform == "darwin" else "xdg-open"
+                try:
+                    result = subprocess.run([opener, url], stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if result.returncode == 0:
+                        return
+                except OSError:
+                    pass
+            print(url)
+            return
+        with registry_file(prefix.with_suffix(".lock"), "a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if command == "stop":
+                stop_recorded(prefix, root)
+                return
+            info = ensure_recorded(prefix, root, args.port)
+            print(f"Factory dashboard: http://127.0.0.1:{info['port']}/")
+            print("In your own terminal, run factory/bin/dashboard link (or link --open).")
+            if _owner.approval_required():
+                print("Merge is off in this dashboard. To merge, run factory/bin/dashboard --port 0 "
+                      "in a terminal outside Claude Code and open the URL it prints.")
+    except (OSError, Refused, RuntimeError) as error:
+        sys.exit(str(error))
+
+
+def main():
+    inside_claude = bool(CLAUDE_MARKERS.intersection(os.environ))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--open", action="store_true")
+    args = parser.parse_args()
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        server.inside_claude = inside_claude
+        token = secrets.token_urlsafe(32)
+        server.token = token.encode("ascii")
+        url = f"http://127.0.0.1:{server.server_port}/#token={token}"
+        print(url, flush=True)
+        if args.open:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in {"ensure", "link", "stop", "serve-recorded"}:
+        recorded_main(sys.argv[1])
+    else:
+        main()

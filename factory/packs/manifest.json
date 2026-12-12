@@ -1,0 +1,443 @@
+{
+  "excerpts": [
+    {
+      "id": "ecc:prisma-patterns",
+      "priority": 60,
+      "stages": [
+        "builder"
+      ],
+      "when": {
+        "stacks": [
+          "prisma"
+        ]
+      }
+    },
+    {
+      "id": "ecc:nextjs-server-actions",
+      "priority": 85,
+      "stages": [
+        "builder",
+        "reviewer-security"
+      ],
+      "when": {
+        "stacks": [
+          "nextjs"
+        ]
+      }
+    },
+    {
+      "id": "ecc:nextjs-async-request-apis",
+      "priority": 75,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "stacks": [
+          "nextjs"
+        ],
+        "nextjs_major": [
+          15,
+          16
+        ]
+      }
+    },
+    {
+      "id": "ecc:nextjs-16-proxy",
+      "priority": 74,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "stacks": [
+          "nextjs"
+        ],
+        "nextjs_major": [
+          16
+        ]
+      }
+    },
+    {
+      "id": "ecc:react-patterns",
+      "priority": 40,
+      "stages": [
+        "builder"
+      ],
+      "when": {
+        "stacks": [
+          "react"
+        ]
+      }
+    },
+    {
+      "id": "ecc:react-testing",
+      "priority": 30,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "stacks": [
+          "react"
+        ]
+      }
+    },
+    {
+      "id": "ecc:react-performance",
+      "priority": 28,
+      "stages": [
+        "reviewer-code"
+      ],
+      "when": {
+        "stacks": [
+          "react"
+        ]
+      }
+    },
+    {
+      "id": "ecc:typescript-patterns",
+      "priority": 38,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "stacks": [
+          "node"
+        ]
+      }
+    },
+    {
+      "id": "ecc:vite-env",
+      "priority": 85,
+      "stages": [
+        "builder",
+        "reviewer-security"
+      ],
+      "when": {
+        "stacks": [
+          "vue",
+          "vite"
+        ]
+      }
+    },
+    {
+      "id": "ecc:nestjs-guards",
+      "priority": 85,
+      "stages": [
+        "builder",
+        "reviewer-security"
+      ],
+      "when": {
+        "stacks": [
+          "nestjs"
+        ]
+      }
+    },
+    {
+      "id": "ecc:nestjs-testing",
+      "priority": 38,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "stacks": [
+          "nestjs"
+        ]
+      }
+    },
+    {
+      "id": "ecc:django-security",
+      "priority": 85,
+      "stages": [
+        "builder",
+        "reviewer-security"
+      ],
+      "when": {
+        "stacks": [
+          "django"
+        ]
+      }
+    },
+    {
+      "id": "ecc:django-orm",
+      "priority": 50,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "stacks": [
+          "django"
+        ]
+      }
+    },
+    {
+      "id": "ecc:fastapi-scoping",
+      "priority": 85,
+      "stages": [
+        "builder",
+        "reviewer-code",
+        "reviewer-security"
+      ],
+      "when": {
+        "stacks": [
+          "fastapi"
+        ]
+      }
+    },
+    {
+      "id": "ecc:fastapi-lifespan-testing",
+      "priority": 75,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "stacks": [
+          "python"
+        ],
+        "async_lifespan": true
+      }
+    },
+    {
+      "id": "ecc:postgres-indexing",
+      "priority": 50,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "stacks": [
+          "postgres"
+        ]
+      }
+    },
+    {
+      "id": "ecc:postgres-policies",
+      "priority": 84,
+      "stages": [
+        "reviewer-security"
+      ],
+      "when": {
+        "stacks": [
+          "postgres"
+        ]
+      }
+    },
+    {
+      "id": "ecc:prisma-review",
+      "priority": 50,
+      "stages": [
+        "reviewer-code"
+      ],
+      "when": {
+        "stacks": [
+          "prisma"
+        ]
+      }
+    },
+    {
+      "id": "ecc:prisma-dto",
+      "priority": 84,
+      "stages": [
+        "reviewer-security"
+      ],
+      "when": {
+        "stacks": [
+          "prisma"
+        ]
+      }
+    },
+    {
+      "id": "ecc:agent-security-hardening",
+      "priority": 95,
+      "stages": [
+        "reviewer-security"
+      ],
+      "when": {
+        "changes": [
+          "model-to-tools"
+        ]
+      }
+    },
+    {
+      "id": "ecc:migration-safety",
+      "priority": 90,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "task_kinds": [
+          "migration"
+        ]
+      }
+    },
+    {
+      "id": "ecc:celery-publish-after-commit",
+      "priority": 90,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "stacks": {
+          "all": [
+            "django",
+            "celery"
+          ]
+        },
+        "changes": [
+          "task-publication"
+        ]
+      }
+    },
+    {
+      "id": "ecc:refactor-parity",
+      "priority": 55,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "task_kinds": [
+          "refactor"
+        ]
+      }
+    },
+    {
+      "id": "ecc:dependency-pinning",
+      "priority": 55,
+      "stages": [
+        "builder",
+        "reviewer-code"
+      ],
+      "when": {
+        "task_kinds": [
+          "dependency-config"
+        ]
+      }
+    },
+    {
+      "id": "ecc:change-impact",
+      "priority": 50,
+      "stages": [
+        "intake"
+      ]
+    },
+    {
+      "id": "pocock:diagnosing-bugs",
+      "priority": 100,
+      "stages": [
+        "builder"
+      ],
+      "when": [
+        {
+          "task_kinds": [
+            "bug-fix"
+          ]
+        },
+        {
+          "failed_gate": true
+        }
+      ]
+    },
+    {
+      "id": "uiux:lookup",
+      "priority": 99,
+      "stages": [
+        "builder",
+        "reviewer-ux"
+      ],
+      "when": {
+        "surfaces": [
+          "ui"
+        ]
+      }
+    },
+    {
+      "id": "ecc:frontend-a11y",
+      "priority": 83,
+      "stages": [
+        "builder",
+        "reviewer-ux"
+      ],
+      "when": {
+        "surfaces": [
+          "ui"
+        ]
+      }
+    },
+    {
+      "id": "ecc:click-path-trace",
+      "priority": 83,
+      "stages": [
+        "reviewer-ux"
+      ],
+      "when": {
+        "surfaces": [
+          "ui"
+        ]
+      }
+    },
+    {
+      "id": "uiux:error-recovery",
+      "priority": 82,
+      "stages": [
+        "builder",
+        "reviewer-ux"
+      ],
+      "when": {
+        "surfaces": [
+          "ui"
+        ]
+      }
+    },
+    {
+      "id": "ecc:ui-polish",
+      "priority": 81,
+      "stages": [
+        "builder",
+        "reviewer-ui"
+      ],
+      "when": {
+        "surfaces": [
+          "ui"
+        ]
+      }
+    },
+    {
+      "id": "ecc:nuxt-hydration",
+      "priority": 80,
+      "stages": [
+        "reviewer-ux"
+      ],
+      "when": {
+        "surfaces": [
+          "ui"
+        ],
+        "stacks": [
+          "nuxt"
+        ]
+      }
+    },
+    {
+      "id": "ecc:locale-strings",
+      "priority": 80,
+      "stages": [
+        "reviewer-ux"
+      ],
+      "when": {
+        "surfaces": [
+          "ui"
+        ],
+        "changes": [
+          "locale-strings"
+        ]
+      }
+    }
+  ]
+}

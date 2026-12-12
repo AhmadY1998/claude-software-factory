@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Print report-only quality results for a worktree and base commit."""
+
+import argparse
+import ast
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+FACTORY = Path(__file__).resolve().parents[1]
+TOPICS = ("complexity", "unused", "mutation")
+TIMEOUT = 300
+JS_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
+EXCLUDED = {".git", "node_modules", ".venv", ".worktrees", "dist", "build", "coverage", "factory"}
+JS_TEST = re.compile(
+    r"""//[^\n]*|/\*[\s\S]*?\*/|"""
+    r"""\b(?P<name>(?:it|test|describe)(?:\.(?:skip|only))?|xit|xdescribe|xtest)\s*\(\s*"""
+    r"""(?P<quote>['"\x60])(?P<title>(?:\\.|(?!(?P=quote))[^\\\n])*)(?P=quote)|"""
+    r"""(?P<skip>\.\s*skip\s*\()|"""
+    r"""(?P<string>['"\x60])(?:\\[\s\S]|(?!(?P=string))[^\\])*(?P=string)"""
+)
+TOML_SECTION = re.compile(r"^[ \t]*\[tool\.factory\.quality\][ \t]*(?:#.*)?$", re.MULTILINE)
+TOML_ASSIGNMENT = re.compile(
+    r"""^[ \t]*(?P<key>complexity|unused|mutation|"complexity"|"unused"|"mutation"|'complexity'|'unused'|'mutation')"""
+    r"""[ \t]*=[ \t]*(?P<value>"""
+    r"""\"\"\"(?:\\[\s\S]|[^\\])*?\"\"\"|'''[\s\S]*?'''|"""
+    r""""(?:\\[^\n]|[^"\\\n])*"|'[^'\n]*')[ \t]*(?:#.*)?$""",
+    re.MULTILINE,
+)
+TOML_ESCAPE = re.compile(r"\\(?:([ \t]*\r?\n\s*)|U([0-9A-Fa-f]{8})|u([0-9A-Fa-f]{4})|(.))")
+TOML_CONTROLS = {'"': '"', "\\": "\\", "b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r"}
+
+
+def git(worktree, *args):
+    return subprocess.run(
+        ["git", *args], cwd=worktree, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ).stdout
+
+
+def show(value):
+    if not value.isprintable():
+        value = ascii(value)
+    fence = "`" * (1 + max((len(run) for run in re.findall(r"`+", value)), default=0))
+    return f"{fence} {value} {fence}"
+
+
+def size_report(worktree, base):
+    try:
+        config = json.loads((FACTORY / "config.json").read_text(encoding="utf-8"))
+        limit = config["standards"]["pr_size_lines"]
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("invalid PR size limit")
+    except (OSError, ValueError, KeyError, TypeError):
+        print("- PR size (C2): configuration unavailable.")
+        return
+    fields = iter(git(worktree, "diff", "--numstat", "-z", "--no-ext-diff", base, "HEAD", "--").split(b"\0"))
+    added = deleted = 0
+    for field in fields:
+        if not field:
+            break
+        plus, minus, path = field.split(b"\t", 2)
+        if not path:
+            # Renames and copies encode both filenames after the count record.
+            next(fields)
+            next(fields)
+        if plus != b"-":
+            added += int(plus)
+            deleted += int(minus)
+    changed = added + deleted
+    print(f"- PR size (C2): {changed} changed lines (+{added}/-{deleted}), "
+          f"{'over' if changed > limit else 'within'} the {limit}-line limit.")
+
+
+def run_tool(argv, worktree, output, *, shell=False):
+    with subprocess.Popen(
+        argv, cwd=worktree, shell=shell, start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+    ) as process:
+        try:
+            return f"exit {process.wait(timeout=TIMEOUT)}"
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            return f"timed out after {TIMEOUT}s"
+
+
+def duplication_report(worktree):
+    if not shutil.which("jscpd"):
+        print("- Duplication (C1, jscpd): not installed.")
+        return
+    ignore = ",".join(f"**/{name}/**" for name in sorted(EXCLUDED - {".git"}))
+    with tempfile.TemporaryDirectory(prefix="factory-jscpd-") as directory:
+        with open(os.devnull, "wb") as discard:
+            outcome = run_tool(
+                ["jscpd", "--reporters", "json", "--output", directory, "--ignore", ignore, "."],
+                worktree, discard,
+            )
+        result = json.loads((Path(directory) / "jscpd-report.json").read_text(encoding="utf-8"))
+        totals = result["statistics"]["total"]
+        clones, lines, percentage = (totals[k] for k in ("clones", "duplicatedLines", "percentage"))
+        if type(clones) is not int or type(lines) is not int or type(percentage) not in (int, float):
+            raise ValueError("invalid jscpd statistics")
+        if not math.isfinite(percentage):
+            raise ValueError("invalid duplication percentage")
+        print(f"- Duplication (C1, jscpd): {lines} duplicated lines ({percentage:g}%), "
+              f"{clones} clones ({outcome}).")
+
+
+def python_cases(source):
+    tests, skipped = Counter(), Counter()
+
+    def collect(statements, parents=(), parent_skipped=False):
+        for node in statements:
+            if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            name = (*parents, node.name)
+            decorators = (
+                ast.unparse(d.func if isinstance(d, ast.Call) else d)
+                for d in node.decorator_list
+            )
+            is_skipped = parent_skipped or any(
+                d.startswith(("pytest.mark.skip", "unittest.skip")) for d in decorators
+            )
+            if isinstance(node, ast.ClassDef):
+                collect(node.body, name, is_skipped)
+            elif node.name.startswith("test"):
+                tests[".".join(name)] += 1
+                if is_skipped:
+                    skipped[".".join(name)] += 1
+
+    collect(ast.parse(source).body)
+    return tests, skipped
+
+
+def js_cases(source):
+    tests, skipped = Counter(), Counter()
+    for match in JS_TEST.finditer(source):
+        name = match["name"]
+        if name:
+            title = match["title"]
+            if not name.startswith(("describe", "xdescribe")):
+                tests[title] += 1
+            if name.startswith("x") or name.endswith(".skip"):
+                skipped[title] += 1
+        elif match["skip"]:
+            skipped[".skip() call"] += 1
+    return tests, skipped
+
+
+def test_diff(worktree, base):
+    fields = iter(os.fsdecode(git(
+        worktree, "diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", base, "HEAD", "--",
+    )).split("\0"))
+    for status in fields:
+        if not status:
+            break
+        old = new = next(fields)
+        if status.startswith(("R", "C")):
+            new = next(fields)
+        yield old if status != "A" else None, new if status != "D" else None
+
+
+def cases_at(worktree, ref, path):
+    if path is None:
+        return Counter(), Counter()
+    file = Path(path)
+    if EXCLUDED.intersection(file.parts[:-1]):
+        return Counter(), Counter()
+    if file.suffix == ".py" and (file.name.startswith("test_") or file.stem.endswith("_test")):
+        return python_cases(git(worktree, "show", f"{ref}:{path}"))
+    if file.suffix in JS_SUFFIXES and (
+        file.stem.endswith((".test", ".spec"))
+        or {"tests", "test", "__tests__", "e2e"}.intersection(file.parts[:-1])
+    ):
+        return js_cases(git(worktree, "show", f"{ref}:{path}").decode("utf-8-sig"))
+    return Counter(), Counter()
+
+
+def test_report(worktree, base):
+    reported = False
+    for old, new in test_diff(worktree, base):
+        try:
+            previous, old_skips = cases_at(worktree, base, old)
+            current, new_skips = cases_at(worktree, "HEAD", new)
+        except (ValueError, OSError, SyntaxError, subprocess.CalledProcessError):
+            print(f"- Tests (T4): analysis unavailable for {show(new or old)}.")
+            reported = True
+            continue
+        for status, path, names in (
+            ("skipped", new, new_skips - old_skips),
+            ("removed", old, previous - current),
+        ):
+            for name in sorted(names.elements()):
+                print(f"- Test {status} (T4): {show(path)} — {show(name)}")
+                reported = True
+    if not reported:
+        print("- Tests (T4): no newly skipped or removed tests found.")
+
+
+def unescape(match):
+    continuation, wide, narrow, char = match.groups()
+    if continuation is not None:
+        return ""
+    if wide or narrow:
+        return chr(int(wide or narrow, 16))
+    return TOML_CONTROLS[char]
+
+
+def parse_command(value):
+    quote = value[0]
+    if value.startswith(quote * 3):
+        command = value[3:-3].removeprefix("\n")
+    else:
+        command = value[1:-1]
+    return TOML_ESCAPE.sub(unescape, command) if quote == '"' else command
+
+
+def python_commands(pyproject):
+    if not pyproject.is_file():
+        return {}
+    text = pyproject.read_text(encoding="utf-8")
+    section = TOML_SECTION.search(text)
+    if section is None:
+        return {}
+    commands = {}
+    offset = section.end()
+    while offset < len(text):
+        offset += 1  # skip preceding newline
+        end = text.find("\n", offset)
+        if end == -1:
+            end = len(text)
+        line = text[offset:end].lstrip()
+        if line.startswith("["):
+            break
+        match = TOML_ASSIGNMENT.match(text, offset)
+        if match:
+            topic = match["key"].strip("'\"")
+            try:
+                commands[topic] = parse_command(match["value"])
+            except (KeyError, ValueError):
+                commands[topic] = None
+            end = match.end()
+        else:
+            key = line.partition("=")[0].strip().strip("'\"")
+            if key in TOPICS:
+                commands[key] = None
+        offset = end
+    return commands
+
+
+def configured_report(worktree):
+    npm_scripts = {}
+    manifest = worktree / "package.json"
+    if manifest.is_file():
+        try:
+            npm_scripts = json.loads(manifest.read_text(encoding="utf-8")).get("scripts", {})
+            if not isinstance(npm_scripts, dict):
+                raise ValueError("invalid scripts")
+        except (ValueError, OSError, AttributeError):
+            print("- C4: package.json scripts unavailable.")
+            npm_scripts = {}
+    try:
+        shell_commands = python_commands(worktree / "pyproject.toml")
+    except (OSError, ValueError):
+        print("- C4: pyproject.toml quality commands unavailable.")
+        shell_commands = {}
+
+    for topic in TOPICS:
+        script = f"quality:{topic}"
+        if script not in npm_scripts and topic not in shell_commands:
+            print(f"- {topic.capitalize()} (C4): not configured.")
+            continue
+        if script in npm_scripts:
+            command_report(topic, "npm", ["npm", "run", script], worktree)
+        if topic in shell_commands:
+            command_report(topic, "pyproject.toml", shell_commands[topic], worktree, shell=True)
+
+
+def command_report(topic, source, command, worktree, *, shell=False):
+    prefix = f"- {topic.capitalize()} (C4, {source}):"
+    if command is None:
+        print(f"{prefix} invalid command.")
+        return
+    try:
+        with tempfile.TemporaryFile() as output:
+            outcome = run_tool(command, worktree, output, shell=shell)
+            output.seek(0)
+            print(f"{prefix} {outcome}, {sum(1 for _ in output)} output lines.")
+    except (OSError, ValueError):
+        print(f"{prefix} command unavailable.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("worktree", type=Path)
+    parser.add_argument("base")
+    args = parser.parse_args()
+    worktree = args.worktree.resolve()
+    for label, fn, values in (
+        ("PR size (C2)", size_report, (worktree, args.base)),
+        ("Duplication (C1, jscpd)", duplication_report, (worktree,)),
+        ("Skipped and removed tests (T4)", test_report, (worktree, args.base)),
+        ("Project quality commands (C4)", configured_report, (worktree,)),
+    ):
+        try:
+            fn(*values)
+        except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.CalledProcessError):
+            print(f"- {label}: report unavailable.")
+
+
+if __name__ == "__main__":
+    main()

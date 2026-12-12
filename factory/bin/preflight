@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Check trust, skills and engineering standards before a factory run."""
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+import _codex
+import _owner
+from _payload import RECORD, parse_record
+from _state import Refused, open_factory
+
+
+def checkout_git_env():
+    local_vars = subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split()
+    return {name: value for name, value in os.environ.items() if name not in local_vars}
+
+
+def main_worktree(checkout, common_dir, env):
+    worktrees = subprocess.check_output(
+        ["git", "worktree", "list", "--porcelain", "-z"],
+        cwd=checkout, env=env, stderr=subprocess.DEVNULL)
+    main_checkout = Path(os.fsdecode(worktrees.partition(b"\0")[0].removeprefix(b"worktree ")))
+    if main_checkout != common_dir:
+        return main_checkout
+
+    # Git can report only the metadata directory after --separate-git-dir.
+    # A nearby main checkout can be identified by its .git file pointing there.
+    matches = set()
+    for parent in {common_dir.parent, checkout.parent}:
+        for gitfile in (parent / ".git", *parent.glob("*/.git")):
+            try:
+                if not gitfile.is_file():
+                    continue
+                prefix, _, target = gitfile.read_bytes().rstrip(b"\r\n").partition(b": ")
+                if prefix != b"gitdir" or not target:
+                    continue
+                if (gitfile.parent / os.fsdecode(target)).resolve() == common_dir:
+                    matches.add(gitfile.parent.resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
+    if len(matches) == 1:
+        return matches.pop()
+    return main_checkout
+
+
+def check_standards(checkout):
+    python_project = any((checkout / name).is_file()
+                         for name in ("pyproject.toml", "requirements.txt"))
+    required = {
+        "gitleaks": "install gitleaks >= 8.30.1 from github.com/gitleaks/gitleaks/releases",
+    }
+    if python_project or (checkout / "package.json").is_file():
+        required["semgrep"] = "pipx install semgrep"
+    if python_project:
+        required["pip-audit"] = "pipx install pip-audit"
+
+    missing = [tool for tool in required if not shutil.which(tool)]
+    for tool in missing:
+        print(f"{tool} is not installed ({required[tool]}).", file=sys.stderr)
+
+    bad_version = False
+    if "gitleaks" not in missing:
+        try:
+            version = subprocess.check_output(["gitleaks", "version"], cwd=checkout,
+                                              stderr=subprocess.DEVNULL)
+            match = re.match(rb"v?(\d+)\.(\d+)\.(\d+)", version.strip())
+            bad_version = not match or tuple(map(int, match.groups())) < (8, 30, 1)
+        except (OSError, subprocess.SubprocessError):
+            bad_version = True
+        if bad_version:
+            print(f"gitleaks >= 8.30.1 is required ({required['gitleaks']}).", file=sys.stderr)
+
+    bin_dir = checkout / "factory" / "bin"
+    for tool, args in (("standards", ["check"]), ("uiux", ["check", "--if-synced"])):
+        command = bin_dir / tool
+        try:
+            result = subprocess.run([str(command), *args], cwd=checkout)
+        except OSError as exc:
+            print(f"Could not run {command} {' '.join(args)}: {exc}", file=sys.stderr)
+            return 1
+        if result.returncode:
+            return 1
+    return int(bool(missing or bad_version))
+
+
+def check_installed_base(checkout):
+    marker = Path(RECORD).name
+    with open_factory(checkout / "factory") as factory:
+        if factory.mode(marker) is None:
+            return
+        base = factory.read_json("config.json")["base_branch"]
+        ref = f"origin/{base}"
+        try:
+            local_data = factory.read(marker)
+        except (OSError, ValueError, Refused) as exc:
+            raise Refused(f"Could not read the local {RECORD} for {ref}: {exc}") from exc
+    env = checkout_git_env()
+    env["GIT_NO_LAZY_FETCH"] = "1"
+
+    def git(*args):
+        return subprocess.run(["git", "--no-replace-objects", *args],
+                              cwd=checkout, env=env, capture_output=True)
+
+    fetched = git("show-ref", "--verify", "--hash", f"refs/remotes/{ref}")
+    if fetched.returncode:
+        raise Refused(f"{ref} not found; run git fetch origin.")
+    commit = fetched.stdout.strip().decode("ascii")
+    tree = git("ls-tree", "--full-tree", "-r", "-z", commit)
+    if tree.returncode:
+        raise Refused(f"Could not read the last fetched {ref} tree for {RECORD}.")
+    blobs = {}
+    for entry in tree.stdout.split(b"\0")[:-1]:
+        metadata, path = entry.split(b"\t", 1)
+        mode, kind, oid = metadata.decode("ascii").split()
+        if kind == "blob" and mode in ("100644", "100755"):
+            blobs[os.fsdecode(path)] = (mode, oid)
+    if RECORD not in blobs:
+        raise Refused(f"The last fetched {ref} has no regular {RECORD}. Commit and push the install "
+                      f"({RECORD} and the installed files), merge it if you use a PR, then git fetch origin.")
+    data = git("cat-file", "blob", blobs[RECORD][1])
+    if data.returncode:
+        raise Refused(f"Could not read {RECORD} from {ref}.")
+
+    local = parse_record(local_data, f"{RECORD} (local install for {ref})")
+    record = parse_record(data.stdout, f"{RECORD} at {ref}")
+    if local["commit"] != record["commit"]:
+        raise Refused(f"The factory source commit in {RECORD} differs at {ref}.")
+    for path in sorted(local["files"].keys() | record["files"].keys()):
+        if record["files"].get(path) != local["files"].get(path):
+            raise Refused(f"The file signature in {RECORD} differs for {path!r} at {ref}.")
+    for path, signature in sorted(record["files"].items()):
+        mode, oid = blobs.get(path, (None, None))
+        if mode != signature["mode"]:
+            raise Refused(f"The installed file {path!r} is missing or has the wrong mode at {ref}.")
+        blob = git("cat-file", "blob", oid)
+        if blob.returncode or hashlib.sha256(blob.stdout).hexdigest() != signature["sha256"]:
+            raise Refused(f"The installed file {path!r} has different content at {ref}.")
+
+
+def notice_disconnected_install(checkout):
+    try:
+        if not _owner.installed():
+            return
+    except OSError:
+        print("Factory install status is unavailable. Operator repair is needed.", file=sys.stderr)
+        return
+    status = _owner.registry_status()
+    if status == "valid":
+        return
+    message = "This factory installation is disconnected. Operator repair is needed."
+    if status == "missing":
+        try:
+            with open_factory(checkout / "factory") as factory:
+                record = factory.read_json("install.json")
+            sha = record.get("commit") if isinstance(record, dict) else None
+        except (OSError, ValueError, Refused, RecursionError):
+            sha = None
+        if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            message = ("This factory installation is disconnected. Resolve any unfinished runs "
+                       "or local install conflicts first, then run from the factory source checkout:\n"
+                       f"  factory/bin/install --commit {sha} {shlex.quote(str(checkout))}")
+    print(message, file=sys.stderr)
+
+
+def refuse_linked(checkout):
+    try:
+        env = checkout_git_env()
+        git_dir = subprocess.check_output(
+            ["git", "rev-parse", "--path-format=absolute", "--git-dir"],
+            cwd=checkout, env=env, text=True, stderr=subprocess.DEVNULL)
+        common_dir = subprocess.check_output(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=checkout, env=env, text=True, stderr=subprocess.DEVNULL)
+        if git_dir != common_dir:
+            common_path = Path(common_dir.removesuffix("\n")).resolve()
+            try:
+                main_checkout = main_worktree(checkout, common_path, env)
+            except (OSError, subprocess.SubprocessError):
+                main_checkout = common_path.parent
+            print(f"The factory runs from the main checkout {main_checkout}. "
+                  f"Running from {checkout} would nest job worktrees inside it.", file=sys.stderr)
+            return 1
+    except (OSError, subprocess.SubprocessError):
+        print(f"Could not locate Git metadata for {checkout}.", file=sys.stderr)
+        return 1
+    return 0
+
+
+def run_checks(checkout, installed_checkout):
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    config = (Path(config_dir).expanduser() if config_dir is not None else Path.home()) / ".claude.json"
+    try:
+        top_level = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=checkout, env=checkout_git_env(), text=True, stderr=subprocess.DEVNULL)
+        if Path(top_level.removesuffix("\n")).resolve(strict=True) != checkout:
+            raise ValueError("not the checkout root")
+        settings = json.loads(config.read_text(encoding="utf-8"))
+        trusted = settings["projects"][str(checkout)]["hasTrustDialogAccepted"] is True
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+        pass
+    else:
+        if trusted:
+            try:
+                check_installed_base(installed_checkout)
+            except Refused as exc:
+                print(exc, file=sys.stderr)
+                return 1
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                print(f"Could not check the installed base: {exc}", file=sys.stderr)
+                return 1
+            try:
+                skills = subprocess.run([str(checkout / "factory/bin/skill-path"), "--check"], cwd=checkout)
+            except OSError as exc:
+                print(f"Could not run skill-path --check: {exc}", file=sys.stderr)
+                return 1
+            if skills.returncode:
+                return 1
+            if check_standards(checkout):
+                return 1
+            try:
+                _codex.launch_env(checkout)
+            except _codex.Exit as exc:
+                print(_codex.scrub(exc), file=sys.stderr)
+                return 1
+            print("Factory Codex home and inventory passed.")
+            notice_disconnected_install(checkout)
+            return 0
+    print(f"Claude Code trust is missing for {checkout} in {config}. Frontmatter hooks "
+          "(intake's guards and the builder's Bash guard and Stop-hook gate) require trust.", file=sys.stderr)
+    print(f'Run `cd {shlex.quote(str(checkout))} && CODEX_HOME="$HOME/.factory-codex-home" claude` '
+          "and accept the trust dialog.", file=sys.stderr)
+    return 1
+
+
+def main(argv):
+    if argv:
+        print("Usage: preflight", file=sys.stderr)
+        return 2
+    checkout = Path(__file__).resolve().parents[2]
+    return refuse_linked(checkout) or run_checks(checkout, checkout)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

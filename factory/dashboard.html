@@ -1,0 +1,953 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Software Factory</title>
+<style>
+  :root {
+    --bg: #14151b;
+    --panel: #1a1c24;
+    --card: #20222c;
+    --card-hover: #252835;
+    --line: #2b2e3b;
+    --text: #e4e5ea;
+    --muted: #868ba0;
+    --faint: #5b6075;
+    --active: #8be9fd;
+    --pass: #50fa7b;
+    --changes: #ffb86c;
+    --human: #ff5555;
+    --merged: #bd93f9;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font: inherit; color: inherit; }
+
+  /* Header */
+  header {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 16px;
+    flex-wrap: wrap; padding: 28px 32px 8px;
+  }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+  .status { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .status .dot {
+    display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--pass); margin-right: 6px; vertical-align: 1px;
+  }
+  .status.error { color: var(--human); }
+  .status.error .dot { background: var(--human); }
+  .run-note { margin: 12px 32px 0; color: var(--muted); }
+  .banner {
+    margin: 12px 32px 0; padding: 10px 14px; border: 1px solid var(--human);
+    border-radius: 8px; color: var(--human); font-family: var(--mono); font-size: 12px;
+  }
+
+  /* Board */
+  .board {
+    display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 12px;
+    padding: 20px 32px 40px; align-items: start;
+  }
+  .col { min-width: 0; }
+  .col-head {
+    display: flex; align-items: center; gap: 8px; padding: 0 2px 10px;
+    border-bottom: 1px solid var(--line); margin-bottom: 12px; position: relative;
+  }
+  .col-head h2 { margin: 0; font-size: 13px; font-weight: 600; }
+  .col-head .who { font-size: 11px; color: var(--faint); font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .col-head .count {
+    margin-left: auto; font-family: var(--mono); font-size: 11px; color: var(--muted);
+  }
+  .col:not(:last-child):not(:nth-last-child(2)) .col-head::after {
+    content: "›"; position: absolute; right: -10px; top: -2px; color: var(--faint); font-size: 16px;
+  }
+  .col.human .col-head { border-bottom-color: color-mix(in srgb, var(--human) 55%, transparent); }
+  .col.human h2 { color: var(--human); }
+  .col.merged-col h2 { color: var(--merged); }
+  .empty { color: var(--faint); font-size: 12px; padding: 4px 2px; }
+  .human-group h3 { margin: 12px 2px 6px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+
+  /* Cards */
+  .card {
+    display: block; width: 100%; text-align: left; cursor: pointer; color: inherit;
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 12px 10px; margin-bottom: 10px;
+    transition: background .15s, border-color .15s, transform .15s;
+  }
+  .card:hover { background: var(--card-hover); transform: translateY(-1px); }
+  .card:focus-visible { outline: 2px solid var(--active); outline-offset: 2px; }
+  .card.live { border-color: color-mix(in srgb, var(--active) 35%, var(--line)); }
+  .card.human {
+    border-color: var(--human);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--human) 40%, transparent),
+                0 8px 24px -12px color-mix(in srgb, var(--human) 60%, transparent);
+  }
+  .card.done { opacity: .72; }
+  .card.compact { padding: 6px 12px; font-size: 12px; }
+  .card.rejected .feature { text-decoration: line-through; text-decoration-color: var(--faint); }
+  .flag.wait { color: var(--changes); }
+  .card-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-bottom: 4px; }
+  .num { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .card-top .num { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pulse {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--active);
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  .flag {
+    margin-left: auto; font-size: 10px; font-weight: 600; letter-spacing: .06em;
+    text-transform: uppercase; color: var(--human); overflow-wrap: anywhere;
+  }
+  .feature { font-size: 13px; line-height: 1.4; margin: 0 0 6px; }
+  .links { display: flex; flex-wrap: wrap; gap: 2px 10px; font-family: var(--mono); font-size: 11px; }
+  .links a { color: var(--active); text-decoration: none; }
+  .links a:hover { text-decoration: underline; }
+  .meta { display: flex; flex-wrap: wrap; gap: 2px 10px; margin-top: 8px; font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .meta .risk-high { color: var(--human); } .meta .risk-medium { color: var(--changes); }
+  .chip.gate { flex: 0 0 38px; }
+  .chip.FAIL { border: 1px solid transparent; color: var(--human); background: color-mix(in srgb, var(--human) 16%, transparent); }
+  .branch {
+    font-family: var(--mono); font-size: 11px; color: var(--faint);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .rounds { margin-top: 10px; display: grid; gap: 5px; }
+  .round { display: flex; align-items: center; gap: 4px; }
+  .round .r { font-family: var(--mono); font-size: 10px; color: var(--faint); width: 20px; }
+  .chip {
+    flex: 1; text-align: center; font-family: var(--mono); font-size: 10px;
+    padding: 2px 0; border-radius: 4px; border: 1px dashed var(--faint); color: var(--faint);
+  }
+  .chip.wait { animation: breathe 1.6s ease-in-out infinite; }
+  .chip.PASS {
+    border: 1px solid transparent; color: var(--pass);
+    background: color-mix(in srgb, var(--pass) 14%, transparent);
+  }
+  .chip.CHANGES {
+    border: 1px solid transparent; color: var(--changes);
+    background: color-mix(in srgb, var(--changes) 16%, transparent);
+  }
+  .chip.bad { border: 1px solid var(--human); color: var(--human); }
+  .hint {
+    margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line);
+    font-family: var(--mono); font-size: 10.5px; color: var(--muted); line-height: 1.6;
+    overflow-wrap: anywhere;
+  }
+
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
+  @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+  @media (prefers-reduced-motion: reduce) { .pulse, .chip.wait { animation: none; } }
+
+  /* Drawer */
+  .scrim {
+    position: fixed; inset: 0; background: rgba(5, 6, 10, .55);
+    opacity: 0; pointer-events: none; transition: opacity .2s;
+  }
+  .drawer {
+    position: fixed; top: 0; right: 0; bottom: 0; width: min(920px, 100vw);
+    background: var(--panel); border-left: 1px solid var(--line);
+    display: grid; grid-template-rows: auto 1fr; visibility: hidden;
+  }
+  .open .scrim { opacity: 1; pointer-events: auto; }
+  .open .drawer { visibility: visible; }
+  .d-head { padding: 20px 24px 16px; border-bottom: 1px solid var(--line); position: relative; }
+  .d-head .num { font-size: 12px; }
+  .d-head h3 { margin: 4px 40px 6px 0; font-size: 16px; font-weight: 600; line-height: 1.35; }
+  .close {
+    position: absolute; top: 16px; right: 16px; width: 32px; height: 32px;
+    border-radius: 8px; border: 1px solid var(--line); background: none; cursor: pointer;
+    color: var(--muted); font-size: 18px; line-height: 1;
+  }
+  .close:hover { color: var(--text); border-color: var(--muted); }
+  .d-body { display: grid; grid-template-columns: 200px 1fr; min-height: 0; }
+  .files { border-right: 1px solid var(--line); padding: 14px 10px; overflow-y: auto; }
+  .files .group {
+    font-size: 10px; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--faint); margin: 12px 8px 4px;
+  }
+  .files .group:first-child { margin-top: 0; }
+  .file {
+    display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+    background: none; border: 0; border-radius: 6px; padding: 5px 8px; cursor: pointer;
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+  }
+  .file:hover { background: var(--card); color: var(--text); }
+  .file.on { background: var(--card-hover); color: var(--text); }
+  .file .rn { display: none; }
+  .file .v { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); flex: none; }
+  .v.good { background: var(--pass); } .v.warn { background: var(--changes); } .v.stop { background: var(--human); }
+  .doc { overflow-y: auto; padding: 22px 28px 60px; min-width: 0; }
+
+  .doc pre, .actions pre {
+    white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono);
+  }
+  .actions { margin-top: 12px; }
+  .actions textarea {
+    display: block; width: 100%; min-height: 64px; padding: 8px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+  }
+  .actions button {
+    margin: 6px 6px 0 0; padding: 5px 10px; background: var(--card);
+    border: 1px solid var(--line); border-radius: 6px; cursor: pointer;
+  }
+  .actions button:disabled { opacity: .45; cursor: default; }
+  .hint p { margin: 4px 0; }
+  .details { margin: 0 0 16px; }
+  .details summary { cursor: pointer; color: var(--active); }
+  .detail-row { overflow-wrap: anywhere; padding: 3px 0; font: 12px/1.6 var(--mono); }
+
+  footer {
+    padding: 0 32px 32px; font-family: var(--mono); font-size: 11px; color: var(--faint);
+    display: flex; gap: 20px; flex-wrap: wrap;
+  }
+
+  @media (max-width: 1100px) {
+    .board { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 28px; }
+    .col-head::after { display: none; }
+  }
+  @media (max-width: 640px) {
+    header { padding: 20px 16px 4px; }
+    .banner, .run-note { margin: 12px 16px 0; }
+    .board { grid-template-columns: 1fr; padding: 16px 16px 32px; }
+    footer { padding: 0 16px 24px; }
+    .d-head { padding: 16px; }
+    .d-body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+    .files {
+      border-right: 0; border-bottom: 1px solid var(--line); display: flex; gap: 4px;
+      overflow-x: auto; padding: 8px;
+    }
+    .files .group { display: none; }
+    .file { width: auto; white-space: nowrap; }
+    .file .rn { display: inline; white-space: pre; }
+    .doc { padding: 18px 16px 48px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Software factory</h1>
+  <div class="status" id="codex-usage" hidden></div>
+  <div class="status" id="status">connecting…</div>
+</header>
+<div id="banner"></div>
+<div class="run-note" id="run-note" hidden>No active run. Start one with /factory run.</div>
+<main class="board" id="board"></main>
+<footer>
+  <span>/factory run</span>
+  <span>/factory run &lt;n&gt;</span>
+  <span>/factory &lt;anything&gt;</span>
+  <span id="totals"></span>
+</footer>
+
+<div id="overlay">
+  <div class="scrim" data-close></div>
+  <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="d-title">
+    <div class="d-head">
+      <div class="num" id="d-num"></div>
+      <h3 id="d-title"></h3>
+      <div class="links" id="d-links"></div>
+      <button class="close" data-close aria-label="Close">×</button>
+    </div>
+    <div class="d-body">
+      <nav class="files" id="d-files"></nav>
+      <article class="doc">
+        <section id="d-activity"></section>
+        <pre id="d-prompt" hidden></pre>
+        <section id="d-merge-outcome" hidden></section>
+        <section class="actions" id="d-actions"></section>
+        <pre role="status" id="d-output"></pre>
+        <pre id="d-doc"></pre>
+      </article>
+    </div>
+  </aside>
+</div>
+
+<script>
+const POLL_MS = 2000
+const token = new URLSearchParams(location.hash.slice(1)).get('token')
+if (location.hash) history.replaceState(null, '', location.pathname + location.search)
+const validJobId = (id) => /^[0-9]{3,}-[a-z0-9-]+$/.test(id)
+const api = (url, options = {}) => fetch(url, {
+  cache: 'no-store',
+  ...options,
+  headers: { 'X-Factory-Token': token, ...options.headers },
+})
+const COLUMNS = [
+  { label: 'Intake', who: 'intake ⇄ challenger', stages: ['intake', 'needs-info'], empty: 'No issues in intake' },
+  { label: 'Build', who: 'builder · gate', stages: ['spec', 'build', 'gate'], empty: 'Nothing building' },
+  { label: 'Review', who: 'routed reviewers', stages: ['review', 'redteam'], empty: 'Nothing in review' },
+  { label: 'Approve', who: 'approver · merge', stages: ['approve', 'merging'], empty: 'Nothing waiting to merge' },
+  { label: 'Needs human', who: 'you', stages: ['needs-human', 'awaiting-merge'], cls: 'human', empty: 'No jobs waiting on you' },
+  { label: 'Done', who: 'merged · rejected', stages: ['merged', 'rejected'], cls: 'merged-col', empty: 'Nothing finished yet' },
+]
+const DONE_CARDS = 3
+const ESCALATION_ORDER = ['approver', 'blocked', 'gate-exhausted', 'review-exhausted', 'redteam-failed', 'merge-failed', 'checks-failed', 'lineage']
+const STAGES = new Set(COLUMNS.flatMap((c) => c.stages))
+const LIVE = new Set(['intake', 'spec', 'build', 'gate', 'review', 'redteam', 'approve', 'merging'])
+const isDone = (job) => job.stage === 'merged' || job.stage === 'rejected'
+const AWAITING_MERGE = 'Awaiting your merge'
+const SHORT = { code: 'code', ux: 'ux', ui: 'ui', security: 'sec' }
+
+const $ = (id) => document.getElementById(id)
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+
+let jobs = []
+let lastRender = ''
+const roundCache = new Map() // "<job>/<n>" -> verdicts of a finished round
+let openJobId = null
+let openPath = null
+let openText = null
+let actionPanel = null
+let submitting = false
+const actionIds = new Map()
+const activity = new Map()
+const doneCards = new Map()
+let cardData = new Map()
+
+async function fetchText(url) {
+  const res = await api('/api/' + url)
+  if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`)
+  return res.text()
+}
+
+async function getActivity(id) {
+  const res = await api(`/api/activity/${id}`)
+  if (!res.ok) throw new Error(`Activity unavailable (HTTP ${res.status})`)
+  return res.json()
+}
+
+async function getCard(job) {
+  const cached = doneCards.get(job.id)
+  if (cached?.stage === job.stage && cached.round === job.round) return cached
+  try {
+    const res = await api(`/api/card/${job.id}`)
+    if (!res.ok) return null
+    const data = await res.json()
+    if (data?.job !== job.id || data.stage !== job.stage || data.round !== job.round) return null
+    if (isDone(job)) doneCards.set(job.id, data)
+    return data
+  } catch { return null }
+}
+
+async function refreshRuns() {
+  const note = $('run-note')
+  try {
+    const ids = JSON.parse(await fetchText('runs'))
+    const runs = await Promise.all(ids.map(async (id) => JSON.parse(await fetchText(`runs/${id}/run.json`))))
+    note.hidden = runs.some((run) => run.status === 'active')
+  } catch { note.hidden = true }
+}
+
+async function refreshUsage() {
+  const line = $('codex-usage')
+  let limits = []
+  try {
+    const res = await api('/api/usage')
+    const usage = res.ok ? (await res.json()).codex : null
+    if (usage) limits = [usage.primary, usage.secondary].filter(Boolean).map((limit) => {
+      const minutes = limit.window_minutes
+      const window = minutes % 1440 === 0 ? `${minutes / 1440}d`
+        : minutes % 60 === 0 ? `${minutes / 60}h` : `${minutes}m`
+      return `${limit.used_percent}% of the ${window} limit, resets ${new Date(limit.resets_at * 1000).toLocaleString()}`
+    })
+  } catch { /* Usage is independent of job status. */ }
+  line.hidden = !limits.length
+  line.textContent = limits.length ? `Codex usage · ${limits.join(' · ')}` : ''
+}
+
+async function fetchFirst(url) {
+  try { return (await fetchText(url)).split('\n')[0].trim() } catch { return null }
+}
+
+// ---- Board ---------------------------------------------------------------
+
+function verdictOf(line) {
+  if (line === null) return 'pending'
+  const m = line.match(/^(?:VERDICT|GATE):\s*(PASS|CHANGES|FAIL)$/)
+  return m ? m[1] : 'invalid'
+}
+
+// Gate and review verdicts come from their files.
+async function roundVerdicts(job, n) {
+  const key = `${job.id}/${n}`
+  if (roundCache.has(key)) return roundCache.get(key)
+  const dir = `jobs/${job.id}/round-${n}/`
+  const v = { gate: verdictOf(await fetchFirst(dir + 'checks.md')), reviews: {} }
+  if (v.gate === 'PASS') {
+    await Promise.all(Object.keys(job.agents?.reviewers || {}).map(async (r) => {
+      v.reviews[r] = verdictOf(await fetchFirst(`${dir}review-${r}.md`))
+    }))
+  }
+  const settled = v.gate === 'FAIL' || (v.gate === 'PASS' && Object.values(v.reviews).every((x) => x === 'PASS' || x === 'CHANGES'))
+  if (settled && n < job.round) roundCache.set(key, v)
+  return v
+}
+
+function chip(label, v, waiting, title, extra = '') {
+  const cls = ['PASS', 'CHANGES', 'FAIL'].includes(v) ? v : v === 'pending' ? (waiting ? 'wait' : '') : 'bad'
+  return `<span class="chip ${extra} ${cls}" title="${esc(title)}: ${esc(v)}">${esc(label)}</span>`
+}
+
+function redTeamRound(job, n) {
+  return job.red_team?.find((record) => record.round === n)
+}
+
+function roundRow(job, n, v, findings) {
+  const current = n === job.round
+  const cells = [chip('gate', v.gate, current && job.stage === 'gate', 'gate', 'gate')]
+  if (v.gate === 'PASS') {
+    for (const r of Object.keys(job.agents?.reviewers || {})) {
+      const finding = findings?.[r]
+      const label = (SHORT[r] || r) + (finding?.open > 0 ? ` ${finding.open}` : '')
+      const title = finding?.ids?.length ? `${r} (${finding.ids.join(', ')})` : r
+      cells.push(chip(label, v.reviews[r], current && job.stage === 'review', title))
+    }
+  }
+  const red = redTeamRound(job, n)
+  const waiting = current && job.stage === 'redteam'
+  if (red || waiting) {
+    const finding = findings?.['red-team']
+    const label = 'red' + (finding?.open > 0 ? ` ${finding.open}` : '')
+    const title = finding?.ids?.length ? `red team (${finding.ids.join(', ')})` : 'red team'
+    const result = ['app-failure', 'failed'].includes(red?.result) ? 'FAIL' : red?.result ?? 'pending'
+    cells.push(chip(label, result, waiting, title))
+  }
+  return `<div class="round"><span class="r">R${n}</span>${cells.join('')}</div>`
+}
+
+function elapsed(job) {
+  const end = job.ended ? new Date(job.ended) : new Date()
+  const min = Math.max(0, Math.floor((end - new Date(job.started)) / 60000))
+  return min >= 60 ? `${Math.floor(min / 60)}h${String(min % 60).padStart(2, '0')}m` : `${min}m`
+}
+
+const link = (url, text) =>
+  typeof url === 'string' && /^https:\/\/(?:www\.)?github\.com\//i.test(url)
+    ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>`
+    : `<span>${esc(text)}</span>`
+
+function links(job, head) {
+  const out = [link(job.issue_url, `issue #${job.issue}`)]
+  if (job.pr) out.push(link(job.pr_url, `PR #${job.pr}`))
+  if (head) out.push(`<code>${esc(head)}</code>`)
+  return out.join('')
+}
+
+function card(job, rounds, data) {
+  const live = LIVE.has(job.stage)
+  const human = ['needs-human', 'awaiting-merge'].includes(job.stage)
+  const [num, ...slug] = job.id.split('-')
+  const flag = job.stage === 'needs-human' ? `<span class="flag">${esc(data?.escalation?.label ?? 'needs you')}</span>`
+    : job.stage === 'needs-info' ? '<span class="flag wait">asked author</span>'
+    : job.stage === 'rejected' ? '<span class="flag wait">rejected</span>' : ''
+  const reason = data?.wait?.reason || (job.feedback_pending ? 'feedback waiting' : '')
+  const wait = reason ? `<span class="flag wait">${esc(reason)}</span>` : ''
+  const risk = job.intake?.risk
+  const snapshot = activity.get(job.id)
+  const active = snapshot?.agents.filter((agent) => !agent.finished).slice(-2) || []
+  const waiting = human || job.stage === 'needs-info'
+  const meta = [
+    risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',
+    `<span>${costLabel(observedCost(job, data))}</span>`,
+    `<span>${elapsed(job)}</span>`,
+    data?.ac ? `<span>✅ ${esc(data.ac.done)}/${esc(data.ac.total)} AC</span>` : '',
+  ].join('')
+  return `
+    <article class="card ${live ? 'live' : ''} ${human ? 'human' : ''} ${isDone(job) ? 'done' : ''} ${job.stage}"
+             data-job="${esc(job.id)}" tabindex="0">
+      <div class="card-top">
+        ${live ? '<span class="pulse" aria-label="running"></span>' : ''}
+        <span class="num">${esc(num)} · ${esc(slug.join('-'))}</span>
+        ${flag}${wait}
+      </div>
+      <p class="feature">${esc(job.title)}</p>
+      <div class="links">${links(job, data?.head)}</div>
+      ${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : ''}
+      <div class="meta">${meta}</div>
+      ${active.length ? `<div class="hint">${active.map((agent) =>
+        `<p>${esc(agent.type)} · ${esc(agent.model || 'model unknown')} · ${esc(agent.doing || agentStatus(agent))}</p>`).join('')}</div>` : ''}
+      ${waiting ? '<div class="hint">Open job for details</div>' : ''}
+    </article>`
+}
+
+function humanGroups(members, data, markup) {
+  const groups = new Map()
+  for (const job of members) {
+    const escalation = data.get(job.id)?.escalation
+    const awaiting = job.stage === 'awaiting-merge'
+    const source = awaiting ? (job.feedback_pending ? 'feedback-waiting' : job.stage) : escalation?.source
+    if (!groups.has(source)) {
+      const label = awaiting ? (job.feedback_pending ? 'Feedback waiting' : AWAITING_MERGE) : escalation?.label ?? 'needs you'
+      groups.set(source, { label, cards: [] })
+    }
+    groups.get(source).cards.push(markup.get(job.id))
+  }
+  const order = [...ESCALATION_ORDER, ...[...groups.keys()].filter((source) => !ESCALATION_ORDER.includes(source))]
+  return order.filter((source) => groups.has(source)).map((source) => {
+    const { label, cards } = groups.get(source)
+    return `<section class="human-group"><h3>${esc(label)} · ${cards.length}</h3>${cards.join('')}</section>`
+  }).join('')
+}
+
+async function render() {
+  const columns = COLUMNS.map((column) => {
+    const members = jobs.filter((job) => column.stages.includes(job.stage)).reverse()
+    if (!column.stages.includes('merged')) return { column, full: members, compact: [] }
+    members.sort((a, b) => (Date.parse(b.ended) || 0) - (Date.parse(a.ended) || 0))
+    return { column, full: members.slice(0, DONE_CARDS), compact: members.slice(DONE_CARDS) }
+  })
+  const full = columns.flatMap((col) => col.full)
+  const wanted = new Set(full)
+  const opened = jobs.find((job) => job.id === openJobId)
+  if (opened) wanted.add(opened)
+  const data = new Map(await Promise.all([...wanted].map(async (job) => [job.id, await getCard(job)])))
+  const markup = new Map()
+  for (const job of full) {
+    const info = data.get(job.id)
+    const rounds = []
+    for (let n = 1; n <= job.round; n++) {
+      rounds.push(roundRow(job, n, await roundVerdicts(job, n), info?.findings?.[n]))
+    }
+    markup.set(job.id, card(job, rounds, info))
+  }
+  cardData = data
+  const html = columns.map(({ column, full, compact }) => {
+    const cards = column.cls === 'human' ? humanGroups(full, data, markup) : full.map((job) => markup.get(job.id)).join('')
+    const rows = compact.map((job) => `<article class="card done compact" role="button" data-job="${esc(job.id)}" tabindex="0">#${esc(job.issue)} ${esc(job.title)} · ${esc(job.stage)}</article>`).join('')
+    return `
+    <section class="col ${column.cls || ''}">
+      <div class="col-head">
+        <h2>${column.label}</h2><span class="who">${column.who}</span>
+        <span class="count">${(full.length + compact.length) || ''}</span>
+      </div>
+      ${cards + rows || `<div class="empty">${column.empty}</div>`}
+    </section>`
+  }).join('')
+  const problems = jobs.filter((job) => !STAGES.has(job.stage))
+    .map((job) => `Job ${job.id} has unknown stage "${job.stage}"`)
+  const banner = problems.map((p) => `<div class="banner">${esc(p)}</div>`).join('')
+  if (html + banner !== lastRender) {
+    lastRender = html + banner
+    $('board').innerHTML = html
+    $('banner').innerHTML = banner
+  }
+  const running = jobs.filter((j) => LIVE.has(j.stage)).length
+  const amounts = jobs.map((job) => observedCost(job, data.get(job.id))).filter((cost) => cost !== null)
+  const cost = amounts.length ? amounts.reduce((sum, amount) => sum + amount, 0) : null
+  $('totals').textContent = `${running} running · ${costLabel(cost)}${cost === null ? '' : ' API-equivalent'}`
+}
+
+async function poll() {
+  const status = $('status')
+  try {
+    jobs = await loadJobs()
+    const active = jobs.filter((j) => LIVE.has(j.stage) || j.id === openJobId)
+    await Promise.all([refreshUsage(), refreshRuns(), ...active.map(async (job) => {
+      try {
+        activity.set(job.id, await getActivity(job.id))
+      } catch {
+        activity.delete(job.id)
+      }
+    })])
+    await render()
+    if (openJobId) await refreshDrawer()
+    status.className = 'status'
+    status.innerHTML = `<span class="dot"></span>jobs/ · ${new Date().toLocaleTimeString()}`
+  } catch (err) {
+    status.className = 'status error'
+    status.innerHTML = `<span class="dot"></span>${esc(err.message)}`
+  }
+}
+
+async function loadJobs() {
+  const ids = JSON.parse(await fetchText('jobs')).filter(validJobId)
+  return Promise.all(ids.map(async (id) => JSON.parse(await fetchText(`jobs/${id}/job.json`))))
+}
+
+// ---- Drawer --------------------------------------------------------------
+
+const ORDER = ['issue.md', 'intake.md', 'debate.md', 'spec.md', 'build.md',
+  'decision.md', 'approval.md', 'rejection.md']
+const ROUND_ORDER = ['checks', 'review-code', 'review-security', 'review-ux', 'review-ui', 'red-team']
+
+async function listFiles(job) {
+  const feedback = Object.values(job.actions || {}).filter((action) =>
+    action.kind === 'feedback' && Number.isInteger(action.artifact))
+  const files = [...ORDER, ...new Set(feedback.map((action) => `feedback-${action.artifact}.md`))]
+  for (let n = 1; n <= job.round; n++) {
+    files.push(`round-${n}/checks.md`)
+    for (const reviewer of Object.keys(job.agents?.reviewers || {})) {
+      files.push(`round-${n}/review-${reviewer}.md`)
+    }
+    files.push(`round-${n}/red-team.md`)
+  }
+  const available = await Promise.all(files.map(async (file) => {
+    const key = `jobs/${job.id}/${file}`
+    const first = firstLines.has(key) ? firstLines.get(key) : await fetchFirst(key)
+    if (first === null) return null
+    firstLines.set(key, first)
+    return file
+  }))
+  return available.filter(Boolean)
+}
+
+function observedCost(job, card) {
+  if (card?.cost) return card.cost.estimate_usd
+  const snapshot = activity.get(job.id)
+  return snapshot ? snapshot.cost_usd : job.cost_usd ?? null
+}
+
+function costLabel(amount) {
+  return amount == null ? 'cost unknown' : `$${amount.toFixed(2)}`
+}
+
+function agentStatus(agent) {
+  return agent.finished === true ? 'finished' : 'last seen'
+}
+
+function agentElapsed(agent) {
+  if (!agent.started || !agent.last) return 'elapsed unknown'
+  const end = agent.finished === false && agent.doing ? Date.now() : new Date(agent.last)
+  const seconds = Math.max(0, Math.floor((end - new Date(agent.started)) / 1000))
+  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+}
+
+function addRow(parent, value) {
+  const row = document.createElement('div')
+  row.className = 'detail-row'
+  row.textContent = value
+  parent.append(row)
+}
+
+function modelLabel(settings) {
+  if (typeof settings === 'string') return settings
+  const model = settings?.model_id || settings?.model || 'model unknown'
+  return [model, settings?.effort || 'session default'].join(' · ')
+}
+
+function showActivity(job, card) {
+  const panel = $('d-activity')
+  const wasOpen = panel.querySelector('details')?.open ?? true
+  panel.replaceChildren()
+  const details = document.createElement('details')
+  details.className = 'details'
+  details.open = wasOpen
+  const heading = document.createElement('summary')
+  heading.textContent = 'Activity and models'
+  details.append(heading)
+  const snapshot = activity.get(job.id)
+  if (snapshot?.astra) {
+    const astra = snapshot.astra
+    addRow(details, `Challenger · ${modelLabel(astra)} · ${astra.exchanges} exchanges${astra.running ? ' · running' : ''}`)
+  }
+  for (const agent of snapshot?.agents || []) {
+    addRow(details, `${agent.type} · ${modelLabel(agent)} · ${agent.doing || agentStatus(agent)} · ${agentElapsed(agent)} · ${costLabel(agent.cost_usd)}`)
+  }
+  for (const lane of snapshot?.codex || []) {
+    addRow(details, `Codex ${lane.lane} · R${lane.round} · ${modelLabel(lane)} · ${lane.status} · ${costLabel(lane.cost_usd)}`)
+  }
+  const builder = job.agents?.builder
+  if (builder) {
+    const efforts = card?.builder_rounds ?? []
+    const overflow = builder.overflow
+    const row = ['builder', modelLabel(builder), ...efforts.map((e) => 'R' + e.round + ' ' + e.effort)]
+    if (overflow) row.push(`overflow from ${overflow.from.join(' ')} (${overflow.reason})`)
+    addRow(details, row.join(' · '))
+  }
+  for (const [name, settings] of Object.entries(job.agents?.pipeline || {})) {
+    if (name === 'builder' && builder) continue
+    addRow(details, `${name} · ${modelLabel(settings)}`)
+  }
+  for (const [reviewer, settings] of Object.entries(job.agents?.reviewers || {})) {
+    addRow(details, `reviewer-${reviewer} · ${modelLabel(settings)}`)
+  }
+  panel.append(details)
+}
+
+function offerMerge(job) {
+  const esc = job.escalation
+  const reviews = Object.values(job.reviews || {})
+  if (!job.pr || !esc?.head || job.feedback_pending || esc.round !== job.round ||
+      esc.pr !== job.pr || job.gate !== 'PASS' || !reviews.length || reviews.some((v) => v !== 'PASS')) return false
+  if ('red_team' in (job.agents || {}) && redTeamRound(job, job.round)?.result !== 'PASS') return false
+  return esc.source === 'approver' || (['merge-failed', 'checks-failed'].includes(esc.source) &&
+    [job.approval?.head, job.approval?.integration].includes(esc.head))
+}
+
+function presentedMerge(job) {
+  let record, actionId
+  let revision = job.revision
+  if (job.stage === 'merging') {
+    actionId = job.approval?.action_id
+    const action = actionId && job.actions?.[actionId]
+    if (action?.kind !== 'approve' || action.state !== 'in-flight') return null
+    record = { ...job.approval, head: action.head, note: action.note }
+    revision = action.revision
+  } else if (job.stage === 'awaiting-merge' && !job.feedback_pending) {
+    record = job.merge_request
+    if (record?.revision !== revision) return null
+  } else if (job.stage === 'needs-human' && offerMerge(job)) {
+    record = job.escalation
+  }
+  if (!revision || typeof record?.head !== 'string' || !/^[0-9a-f]{40}$/.test(record.head)) return null
+  const repo = record.repo || job.repo
+  const pr = record.pr || job.pr
+  const branch = record.branch || job.branch
+  if (!repo || !pr || !branch) return null
+  return { revision, head: record.head, repo, pr, branch, actionId, skipChecks: record.note === 'skip-checks' }
+}
+
+function showMergeOutcome(outcome) {
+  const panel = $('d-merge-outcome')
+  panel.replaceChildren()
+  panel.hidden = !outcome
+  if (!outcome) return
+  if (outcome.reviewed_head) addRow(panel, `Reviewed commit · ${outcome.reviewed_head}`)
+  if (outcome.integration) addRow(panel, `Integration commit · ${outcome.integration}`)
+  if (outcome.landed) addRow(panel, `Landed commit · ${outcome.landed}`)
+  const attribution = { factory: 'Merged by the factory', github: 'Merged on GitHub', unknown: 'Merge attribution unknown' }
+  if (Object.hasOwn(attribution, outcome.by)) addRow(panel, attribution[outcome.by])
+}
+
+function actionMessage(result) {
+  const outcome = result.outcome
+  if (!outcome?.result) return [result.stage, result.output].filter(Boolean).join('\n').trim()
+  const [kind, value] = outcome.result.split(':', 2)
+  const label = {
+    merged: 'Merged', escalated: `Escalated · ${value?.replaceAll('-', ' ')}`,
+    'rebase-round': `Rebase round ${value}`, 'awaiting-merge': AWAITING_MERGE,
+    'feedback-waiting': 'Feedback waiting for a slot', 'build-round': `Build round ${value}`,
+    intake: 'Returned to intake', rejected: 'Rejected', answered: 'Answer recorded',
+  }[kind] || outcome.result
+  return [label, outcome.detail].filter(Boolean).join('\n')
+}
+
+function updateActionButtons() {
+  const panel = $('d-actions')
+  const hasText = panel.querySelector('textarea')?.value.trim()
+  for (const button of panel.querySelectorAll('button')) {
+    button.disabled = submitting || (button.dataset.action !== 'merge' && !hasText)
+  }
+}
+
+async function showActions(job, card) {
+  const panel = $('d-actions')
+  const human = ['needs-human', 'awaiting-merge'].includes(job.stage)
+  const author = job.stage === 'needs-info'
+  const handoff = human || author ? card?.for_human : null
+  const prompt = $('d-prompt')
+  const section = human ? 'For the human' : 'Questions'
+  prompt.textContent = handoff ? (handoff.fallback ? `(first lines; no ${section} section)\n\n` : '') + handoff.text : ''
+  prompt.hidden = !handoff
+  const revision = job.revision || undefined
+  const merge = presentedMerge(job)
+  const key = JSON.stringify([job.id, job.stage, revision, job.feedback_pending, merge])
+  if (actionPanel === key) return
+  actionPanel = key
+  panel.replaceChildren()
+  if (!token || (!human && !author && !merge)) return
+  const kinds = []
+  let input
+  if (human || author) {
+    const note = human && !job.feedback_pending ? 'feedback' : author && revision ? 'answer' : null
+    input = document.createElement('textarea')
+    input.setAttribute('aria-label', { feedback: 'Feedback or rejection reason',
+      answer: 'Answer or rejection reason' }[note] || 'Rejection reason')
+    input.addEventListener('input', updateActionButtons)
+    panel.append(input)
+    if (note) kinds.push(note)
+    kinds.push('reject')
+  }
+  if (merge?.actionId) {
+    kinds.unshift('merge')
+  } else if (merge) {
+    try {
+      const res = await api(`/api/jobs/${job.id}/job.json`, {
+        headers: { 'X-Factory-Check-Merge': 'yes' },
+      })
+      if (res.ok && res.headers.get('X-Factory-Merge-Eligible') === 'yes' &&
+          JSON.stringify(presentedMerge(await res.json())) === JSON.stringify(merge)) kinds.unshift('merge')
+    } catch {
+      // Feedback and rejection are still available when GitHub is unreachable.
+    }
+  }
+  if (actionPanel !== key || openJobId !== job.id) return
+  for (const kind of kinds) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.dataset.action = kind
+    button.textContent = { merge: merge?.actionId ? 'Finish the merge' : 'Merge',
+      feedback: 'Send feedback', answer: 'Answer', reject: 'Reject' }[kind]
+    button.addEventListener('click', async () => {
+      const approval = kind === 'merge' ? merge : null
+      if (approval) {
+        const message = `${button.textContent} ${approval.repo} PR #${approval.pr}?\n` +
+          `Branch ${approval.branch}\nCommit ${approval.head}` +
+          (approval.skipChecks ? '\nThe original approval requested a GitHub checks override.' : '')
+        if (!confirm(message)) return
+      } else if (kind === 'reject' && !confirm(`Reject #${job.issue}?`)) return
+      const text = approval ? '' : input.value.trim()
+      const request = JSON.stringify([key, kind, text])
+      if (!approval?.actionId && !actionIds.has(request)) actionIds.set(request, crypto.randomUUID())
+      const payload = { revision: approval?.revision ?? revision,
+        action_id: approval?.actionId ?? actionIds.get(request), text }
+      if (approval) payload.head = approval.head
+      submitting = true
+      updateActionButtons()
+      try {
+        const res = await api(`/api/${kind}/${job.id}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        if (!res.ok) throw new Error(`Action failed (HTTP ${res.status})`)
+        const result = await res.json()
+        if (openJobId === job.id) $('d-output').textContent = actionMessage(result)
+        if (result.ok) {
+          if (input && !approval) input.value = ''
+          actionIds.delete(request)
+        }
+      } catch (error) {
+        if (openJobId === job.id) $('d-output').textContent = error.message
+      } finally {
+        await poll()
+        submitting = false
+        updateActionButtons()
+      }
+    })
+    panel.append(button)
+  }
+  updateActionButtons()
+}
+
+function fileRank(path) {
+  // ORDER includes the current intake and debate files. Archived copies are not served.
+  if (ORDER.includes(path)) return [0, ORDER.indexOf(path), path]
+  const round = path.match(/^round-(\d+)\/(.+)\.md$/)
+  if (round) return [2, Number(round[1]) * 10 + ROUND_ORDER.indexOf(round[2]), path]
+  return [1, 0, path]
+}
+
+function sortFiles(files) {
+  return files.sort((a, b) => {
+    const [x, y] = [fileRank(a), fileRank(b)]
+    return x[0] - y[0] || x[1] - y[1] || x[2].localeCompare(y[2])
+  })
+}
+
+function tone(first) {
+  if (/^(VERDICT:\s*PASS|GATE:\s*PASS|APPROVE|STATUS:\s*READY|DECISION:\s*ACCEPT)$/.test(first)) return 'good'
+  if (/^(VERDICT:\s*CHANGES|DECISION:\s*NEEDS-INFO)$/.test(first)) return 'warn'
+  if (/^(ESCALATE|REJECTED|STATUS:\s*BLOCKED|GATE:\s*FAIL|DECISION:\s*REJECT)$/.test(first)) return 'stop'
+  return null
+}
+
+const firstLines = new Map()
+
+async function refreshDrawer() {
+  const job = jobs.find((j) => j.id === openJobId)
+  if (!job) return
+  $('d-title').textContent = job.title
+  if (actionPanel === null) {
+    $('d-prompt').textContent = ''
+    $('d-prompt').hidden = true
+    $('d-actions').replaceChildren()
+  }
+  const card = cardData.has(job.id) ? cardData.get(job.id) : await getCard(job)
+  if (openJobId !== job.id) return
+  const stage = job.stage === 'awaiting-merge' ? (job.feedback_pending ? 'Feedback waiting' : AWAITING_MERGE) : job.stage
+  $('d-num').textContent = `${job.id} · ${stage}${job.round ? ` · round ${job.round}` : ''} · ${costLabel(observedCost(job, card))} · ${elapsed(job)}`
+  $('d-links').innerHTML = links(job, card?.head)
+
+  const base = `jobs/${job.id}/`
+  showActivity(job, card)
+  showMergeOutcome(job.merge_outcome)
+  await showActions(job, card)
+  const files = sortFiles(await listFiles(job))
+  if (openJobId !== job.id) return
+  if (!openPath || !files.includes(openPath)) openPath = files[0] || null
+
+  let text = null
+  if (openPath) {
+    text = await fetchText(base + openPath)
+    firstLines.set(base + openPath, text.split('\n')[0].trim())
+  }
+
+  let group = null
+  $('d-files').innerHTML = files.map((f) => {
+    const g = f.includes('/') ? f.split('/')[0].replace('round-', 'Round ') : 'Job'
+    const head = g !== group ? `<div class="group">${esc(g)}</div>` : ''
+    group = g
+    const round = f.match(/^round-(\d+)\//)
+    const name = round
+      ? `<span class="rn">R${round[1]} </span>${esc(f.split('/')[1].replace(/^review-|\.md$/g, ''))}`
+      : esc(f)
+    const t = tone(firstLines.get(base + f) || '')
+    return `${head}<button class="file ${f === openPath ? 'on' : ''}" data-file="${esc(f)}">
+      <span class="v ${t || ''}"></span>${name}</button>`
+  }).join('') || '<div class="empty">No files yet.</div>'
+
+  if (text !== openText) {
+    openText = text
+    $('d-doc').textContent = text ?? 'No artifacts yet.'
+  }
+}
+
+async function openDrawer(id) {
+  openJobId = id
+  openPath = null
+  openText = undefined
+  actionPanel = null
+  $('d-output').textContent = ''
+  showMergeOutcome(null)
+  document.body.classList.add('open')
+  try {
+    await refreshDrawer()
+  } catch (err) {
+    $('d-doc').textContent = err.message
+  }
+}
+
+function closeDrawer() {
+  openJobId = null
+  document.body.classList.remove('open')
+}
+
+document.addEventListener('click', (e) => {
+  if (e.target.closest('a')) return
+  const cardEl = e.target.closest('[data-job]')
+  if (cardEl) return openDrawer(cardEl.dataset.job)
+  const fileEl = e.target.closest('[data-file]')
+  if (fileEl) {
+    openPath = fileEl.dataset.file
+    openText = undefined
+    $('d-doc').parentElement.scrollTop = 0
+    return refreshDrawer()
+  }
+  if (e.target.closest('[data-close]')) closeDrawer()
+})
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') return closeDrawer()
+  const cardEl = e.target.closest?.('[data-job]')
+  if (cardEl && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openDrawer(cardEl.dataset.job) }
+})
+
+if (token) {
+  const refresh = async () => {
+    await poll()
+    setTimeout(refresh, POLL_MS)
+  }
+  refresh()
+} else {
+  $('status').textContent = 'This page needs a fresh link. If you started the dashboard in a terminal, open the URL it printed there again. For the background dashboard, run factory/bin/dashboard link in your terminal.'
+  render()
+}
+</script>
+</body>
+</html>

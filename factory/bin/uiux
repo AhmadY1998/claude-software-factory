@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""Sync, verify and use the pinned ui-ux-pro-max core."""
+
+import errno
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from _state import Refused, component, json_load, open_factory
+
+FACTORY = Path(__file__).resolve().parents[1]
+CORE = "ui-ux-pro-max"
+LOCK = ".sync.lock"
+LEFTOVER_PREFIXES = (".stage-", ".old-")
+SEARCH = "scripts/search.py"
+RECOVERY = "Run factory/bin/uiux sync to restore the pinned copy."
+NOTICE = (f"{CORE} core is not synced; UI lookups are unavailable until you run "
+          "factory/bin/uiux sync.")
+
+
+class CacheError(Refused):
+    """The local cache is missing, damaged or inaccessible."""
+
+
+class NotSynced(CacheError):
+    """The cache parent or core is absent."""
+
+
+class ForeignEntry(CacheError):
+    """The cache parent contains an entry outside uiux's control."""
+
+
+def valid_path(path):
+    return ("\\" not in path and "\0" not in path
+            and all(part and not part.startswith(".") and part != "__pycache__"
+                    for part in path.split("/")))
+
+
+def load_pin():
+    try:
+        pin = json_load((FACTORY / "config.json").read_text(encoding="utf-8"))["ui_ux_pro_max"]
+        if not isinstance(pin, dict):
+            raise ValueError("ui_ux_pro_max must be an object")
+        for name, pattern in (("commit", r"[0-9a-f]{40}"), ("min_python", r"[0-9]+\.[0-9]+")):
+            if not isinstance(pin.get(name), str) or not re.fullmatch(pattern, pin[name]):
+                raise ValueError(f"invalid {name}")
+        minimum = tuple(map(int, pin["min_python"].split(".")))
+        if not isinstance(pin.get("repo"), str) or not pin["repo"]:
+            raise ValueError("repo must be a non-empty string")
+        if not isinstance(pin.get("root"), str) or not valid_path(pin["root"]):
+            raise ValueError("invalid root")
+
+        files = pin.get("files")
+        if not isinstance(files, dict) or not files:
+            raise ValueError("files must be a non-empty object")
+        if SEARCH not in files:
+            raise ValueError(f"files must include {SEARCH}")
+        tree = {}
+        for path, digest in sorted(files.items()):
+            if not valid_path(path):
+                raise ValueError(f"invalid files path {path!r}")
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(f"invalid SHA-256 for {path!r}")
+            *parents, name = path.split("/")
+            folder = tree
+            for parent in parents:
+                folder = folder.setdefault(parent, {})
+                if not isinstance(folder, dict):
+                    raise ValueError(f"file is also a parent of {path!r}")
+            folder[name] = digest
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        raise Refused(f"config: {error}") from error
+    return pin, tree, minimum
+
+
+@contextmanager
+def cache_errors(path, missing="missing"):
+    try:
+        yield
+    except FileNotFoundError as error:
+        if missing == "not synced":
+            raise NotSynced(f"{path!r}: {missing}") from error
+        raise CacheError(f"{path!r}: {missing}") from error
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENXIO):
+            raise CacheError(f"{path!r} is not a regular file/folder") from error
+        raise CacheError(f"cannot access {path!r}: {error.strerror}") from error
+
+
+@contextmanager
+def directory(parent, name, path, *, create=False, missing="missing"):
+    with ExitStack() as stack:
+        with cache_errors(path, missing):
+            folder = stack.enter_context(parent.open_dir(name, create=create))
+        yield folder
+
+
+@contextmanager
+def regular_fd(folder, name, path, flags, mode=0o600):
+    with cache_errors(path):
+        fd = os.open(component(name), flags | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     mode, dir_fd=folder.fd)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise CacheError(f"{path!r} is not a regular file")
+            yield fd
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def cache_lock(cache, exclusive):
+    flags = os.O_RDWR | os.O_CREAT if exclusive else os.O_RDONLY
+    with ExitStack() as stack:
+        try:
+            lock = stack.enter_context(regular_fd(cache, LOCK, f"cache/{LOCK}", flags))
+        except CacheError as error:
+            if exclusive or not isinstance(error.__cause__, FileNotFoundError):
+                raise
+        else:
+            with cache_errors(f"cache/{LOCK}"):
+                fcntl.flock(lock, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+
+
+def verify_hash(path, data, digest, *, syncing=False):
+    if hashlib.sha256(data).hexdigest() != digest:
+        if syncing:
+            raise Refused(f"{path!r}: does not match the pinned SHA-256 (upstream or pin mismatch)")
+        raise CacheError(f"{path!r}: modified (SHA-256 mismatch)")
+
+
+def write_new(folder, name, data, mode):
+    fd = os.open(component(name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 mode, dir_fd=folder.fd)
+    with os.fdopen(fd, "wb") as out:
+        out.write(data)
+
+
+def verify_tree(folder, tree, prefix="", destination=None):
+    with cache_errors(prefix or CORE):
+        entries = folder.names()
+    for name in entries:
+        if name not in tree:
+            raise CacheError(f"{prefix + name!r}: unexpected entry")
+    for name, expected in tree.items():
+        path = prefix + name
+        if isinstance(expected, dict):
+            if name not in entries:
+                path_to_file = path
+                children = expected
+                while isinstance(children, dict):
+                    child, children = next(iter(children.items()))
+                    path_to_file += "/" + child
+                raise CacheError(f"{path_to_file!r}: missing")
+            with directory(folder, name, path) as child:
+                if destination is None:
+                    verify_tree(child, expected, path + "/")
+                else:
+                    with destination.open_dir(name, create=True) as copy:
+                        verify_tree(child, expected, path + "/", copy)
+        else:
+            with regular_fd(folder, name, path, os.O_RDONLY) as fd:
+                with os.fdopen(fd, "rb", closefd=False) as file:
+                    data = file.read()
+            verify_hash(path, data, expected)
+            if destination is not None:
+                write_new(destination, name, data, 0o600)
+
+
+def check_cache_entries(cache):
+    leftover = None
+    with cache_errors("cache"):
+        for name in cache.names():
+            if name in (CORE, LOCK):
+                continue
+            if not name.startswith(LEFTOVER_PREFIXES):
+                raise ForeignEntry(f"cache/{name}: unexpected entry; remove it by hand "
+                                   "(uiux sync removes only its own .stage-*/.old-* leftovers)")
+            if leftover is None:
+                leftover = name
+    if leftover is not None:
+        raise CacheError(f"cache/{leftover}: interrupted or unexpected entry; run uiux sync")
+
+
+def verify_core(cache, tree, destination=None):
+    with directory(cache, CORE, f"cache/{CORE}", missing="not synced") as core:
+        verify_tree(core, tree, destination=destination)
+
+
+def remove_entry(folder, name, *, check_only=False, prefix="cache/"):
+    mode = folder.mode(name)
+    if mode is None:
+        return
+    if stat.S_ISDIR(mode):
+        path = prefix + name
+        with directory(folder, name, path) as child:
+            if check_only and not os.access(".", os.W_OK | os.X_OK, dir_fd=child.fd):
+                raise CacheError(f"cannot clean up {path!r}: permission denied")
+            for entry in child.names():
+                remove_entry(child, entry, check_only=check_only, prefix=path + "/")
+        if not check_only:
+            os.rmdir(component(name), dir_fd=folder.fd)
+    elif not check_only:
+        os.unlink(component(name), dir_fd=folder.fd)
+
+
+@contextmanager
+def working_directory(folder):
+    # Git starts in the stage directory opened by fd. No cache pathname is
+    # resolved again to launch Git. This CLI runs one operation at a time.
+    original = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fchdir(folder.fd)
+        try:
+            yield
+        finally:
+            os.fchdir(original)
+    finally:
+        os.close(original)
+
+
+def sanitize_git(text):
+    text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\n]*@", r"\1***@", text)
+    text = re.sub(r"\?[^ \t\n]*", "?***", text)
+    return "".join(char if char.isprintable() else "?" for char in text)
+
+
+def git_error(message, stderr):
+    lines = [line.rstrip() for line in stderr.decode("utf-8", "replace").split("\n")]
+    fallback = next((line for line in reversed(lines) if line), "")
+    detail = next((line for line in reversed(lines) if line.startswith(("fatal:", "error:"))),
+                  fallback)
+    if detail:
+        message += f": {sanitize_git(detail)[:300]}"
+    return Refused(message)
+
+
+def git_output(result, error):
+    if result.returncode:
+        raise git_error(error, result.stderr)
+    return result.stdout
+
+
+def fetch_blobs(pin, stage):
+    probe = subprocess.run(["git", "rev-parse", "--local-env-vars"],
+                           stdin=subprocess.DEVNULL, capture_output=True)
+    local_vars = git_output(probe, "cannot read Git local environment variables").decode().split()
+    env = {name: value for name, value in os.environ.items() if name not in local_vars}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", LC_ALL="C")
+
+    def git(*args):
+        return subprocess.run(["git", "--no-replace-objects", *args], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True)
+
+    def require(*args, error):
+        return git_output(git(*args), error)
+
+    repo, commit = pin["repo"], pin["commit"]
+    displayed_repo = sanitize_git(repo)
+    with working_directory(stage):
+        require("init", "--quiet", "--template=", error="cannot initialize stage repository")
+        require("remote", "add", "--", "origin", repo, error=f"cannot add remote {displayed_repo!r}")
+        result = git("fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none",
+                     "origin", commit)
+        if any(line.startswith(b"warning: filtering not recognized by server")
+               for line in result.stderr.split(b"\n")):
+            reason = (f"{displayed_repo} does not support partial clone (blob filter); "
+                      "refusing a full fetch")
+            if result.returncode:
+                raise git_error(f"{reason}\ncannot fetch pinned commit {commit}", result.stderr)
+            raise Refused(reason)
+        git_output(result, f"cannot fetch pinned commit {commit} from {displayed_repo}")
+        head = require("rev-parse", "--verify", "FETCH_HEAD^{commit}",
+                       error=f"cannot verify pinned commit {commit}")
+        if head.strip() != commit.encode("ascii"):
+            raise Refused(f"FETCH_HEAD does not match pinned commit {commit}")
+
+        blobs = {}
+        for path in pin["files"]:
+            full_path = pin["root"] + "/" + path
+            entry = require("--literal-pathspecs", "ls-tree", "-z", commit, "--", full_path,
+                            error=f"cannot read Git tree entry {path!r}")
+            header, _, filename = entry.partition(b"\t")
+            match = re.fullmatch(rb"100(?:644|755) blob ([0-9a-f]{40})", header)
+            if filename != os.fsencode(full_path) + b"\0" or not match:
+                raise Refused(f"{path!r}: expected a regular Git blob")
+            blobs[path] = match[1].decode("ascii")
+
+        require("fetch", "--quiet", "--no-tags", "origin", *dict.fromkeys(blobs.values()),
+                error=f"cannot fetch pinned blobs for {commit}")
+        data_by_path = {}
+        for path, oid in blobs.items():
+            # Older Git releases may ignore GIT_NO_LAZY_FETCH.
+            data = require("-c", "remote.origin.promisor=false", "cat-file", "blob", oid,
+                           error=f"cannot read Git blob {path!r}")
+            verify_hash(path, data, pin["files"][path], syncing=True)
+            data_by_path[path] = data
+    return data_by_path
+
+
+def write_blobs(core, blobs):
+    for path, data in blobs.items():
+        *parents, name = path.split("/")
+        with ExitStack() as stack:
+            folder = core
+            for part in parents:
+                folder = stack.enter_context(folder.open_dir(part, create=True))
+            write_new(folder, name, data, 0o644)
+
+
+def sync(cache, pin, tree):
+    for name in cache.names():
+        if name.startswith(LEFTOVER_PREFIXES):
+            remove_entry(cache, name)
+    check_cache_entries(cache)
+    try:
+        verify_core(cache, tree)
+        return
+    except CacheError:
+        pass
+
+    token = uuid.uuid4().hex
+    stage_name, old_name = f".stage-{token}", f".old-{token}"
+    os.mkdir(stage_name, mode=0o700, dir_fd=cache.fd)
+    try:
+        with cache.open_dir(stage_name) as stage:
+            blobs = fetch_blobs(pin, stage)
+            with stage.open_dir("core", create=True) as core:
+                write_blobs(core, blobs)
+                verify_tree(core, tree)
+            had_core = cache.mode(CORE) is not None
+            if had_core:
+                # Refuse before publication if old directories cannot be cleaned.
+                remove_entry(cache, CORE, check_only=True)
+                os.rename(CORE, old_name, src_dir_fd=cache.fd, dst_dir_fd=cache.fd)
+            try:
+                os.rename("core", CORE, src_dir_fd=stage.fd, dst_dir_fd=cache.fd)
+            except OSError:
+                if had_core:
+                    os.rename(old_name, CORE, src_dir_fd=cache.fd, dst_dir_fd=cache.fd)
+                raise
+        if had_core:
+            remove_entry(cache, old_name)
+    finally:
+        remove_entry(cache, stage_name)
+
+
+def lookup_args(args):
+    if "-n" in args[1:]:
+        raise Refused("-n must come before ux, icons or stack "
+                      "(uiux lookup [-n N] ux|icons|stack ...)")
+    limit = []
+    if args[:1] == ["-n"]:
+        if len(args) < 2 or not re.fullmatch(r"[1-9]|10", args[1]):
+            raise Refused("-n requires a maximum result count from 1 to 10")
+        limit = ["--max-results", args[1]]
+        args = args[2:]
+    if not args:
+        raise Refused("expected ux, icons or stack followed by query words")
+    kind, *words = args
+    if kind in ("ux", "icons"):
+        options = ["--domain", kind]
+    elif kind == "stack":
+        if words and words[0].startswith("-"):
+            raise lookup_refusal(words[0])
+        if not words or not re.fullmatch(r"[a-z0-9-]+", words[0]):
+            raise Refused("expected a stack name matching [a-z0-9-]+ and query words")
+        stack, *words = words
+        options = ["--stack", "nuxtjs" if stack == "nuxt" else stack]
+    else:
+        raise lookup_refusal(kind)
+    if not words or not any(words):
+        raise Refused("expected query words")
+    for word in words:
+        if word.startswith("-"):
+            raise lookup_refusal(word)
+    return [*options, *limit, "--", " ".join(words)]
+
+
+def lookup_refusal(word):
+    return Refused(f"{word} is not a job lookup; style, colour and typography searches are for Shape")
+
+
+def interpreter(minimum, configured):
+    if sys.version_info[:2] >= minimum:
+        return sys.executable
+    for minor in range(20, minimum[1] - 1, -1):
+        candidate = shutil.which(f"python3.{minor}")
+        if candidate is None:
+            continue
+        try:
+            version = subprocess.check_output(
+                [candidate, "-I", "-S", "-c",
+                 "import sys; print('%d.%d' % sys.version_info[:2])"],
+                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if re.fullmatch(r"[0-9]+\.[0-9]+", version) and tuple(map(int, version.split("."))) >= minimum:
+            return candidate
+    raise Refused(f"{CORE} needs Python {configured} or later "
+                  f"(this is {sys.version.split()[0]}, none found on PATH)")
+
+
+def access_cache(pin, tree, command, destination=None):
+    syncing = command == "sync"
+    with open_factory(FACTORY) as factory:
+        with directory(factory, "cache", "cache", create=syncing, missing="not synced") as cache:
+            with cache_lock(cache, exclusive=syncing):
+                if syncing:
+                    sync(cache, pin, tree)
+                else:
+                    check_cache_entries(cache)
+                    verify_core(cache, tree, destination)
+
+
+def main(argv):
+    command, *args = argv or ["help"]
+    if command in ("help", "--help", "-h"):
+        print("usage: uiux sync | check [--if-synced] | "
+              "lookup [-n N] ux|icons <words> | lookup [-n N] stack <stack> <words> | run -- <args>")
+        return 0
+    try:
+        if command not in ("sync", "check", "lookup", "run"):
+            raise Refused("expected sync, check, lookup or run")
+        pin, tree, minimum = load_pin()
+        if command in ("sync", "check"):
+            if args and (command != "check" or args != ["--if-synced"]):
+                raise Refused("unexpected arguments")
+            access_cache(pin, tree, command)
+            return 0
+
+        if command == "lookup":
+            child_args = lookup_args(args)
+        else:
+            if args[:1] != ["--"]:
+                raise Refused("expected run -- <args>")
+            child_args = args[1:]
+        with tempfile.TemporaryDirectory(prefix="factory-uiux-") as private:
+            with open_factory(private) as destination:
+                access_cache(pin, tree, command, destination)
+            python = interpreter(minimum, pin["min_python"])
+            result = subprocess.run([python, "-I", "-S", "-B", str(Path(private) / SEARCH),
+                                     *child_args], stdin=subprocess.DEVNULL)
+            return result.returncode if result.returncode >= 0 else 128 - result.returncode
+    except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
+        if isinstance(error, NotSynced) and command == "check" and args == ["--if-synced"]:
+            print(NOTICE, file=sys.stderr)
+            return 0
+        print(f"uiux {command}: {error}", file=sys.stderr)
+        if (isinstance(error, CacheError) and command != "sync"
+                and not isinstance(error, ForeignEntry)):
+            print(RECOVERY, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,11 @@
+/factory/jobs/
+/factory/plans/
+/factory/runs/
+/factory/standards/owasp/
+/factory/cache/
+/factory/owner-policy.json
+/.worktrees/
+.venv/
+node_modules/
+.DS_Store
+__pycache__/

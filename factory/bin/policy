@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Show or change the connected project's merge approval policy.
+
+Usage:
+  policy show
+  policy merge-approval on|off
+"""
+
+import json
+import os
+import stat
+import sys
+import uuid
+
+sys.dont_write_bytecode = True
+import _owner
+from _state import BadInput, Refused, cli, open_factory
+
+POLICY = _owner.POLICY
+SESSION_MARKERS = {"CLAUDE_CODE_SESSION_ID", "CLAUDECODE", _owner.DASHBOARD_CLAUDE,
+                   "FACTORY_HOSTED_SESSION"}
+
+
+def show():
+    state, value = _owner.merge_policy()
+    print(json.dumps({"connected": _owner.connected(), "file": state, "merge_approval": value,
+                      "approval_required": _owner.approval_required()}))
+
+
+def write_policy(factory, enabled):
+    mode = factory.mode(POLICY)
+    if mode is not None and not stat.S_ISREG(mode):
+        raise Refused(f"{POLICY} is not a regular file. Stop and ask the owner.")
+    temporary = f".tmp-{uuid.uuid4().hex}"
+    with factory.open_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, "w") as stream:
+        try:
+            stream.write(json.dumps({"merge_approval": enabled}, indent=2) + "\n")
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+            os.fsync(stream.fileno())
+            factory.replace(temporary, POLICY)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=factory.fd)
+            except FileNotFoundError:
+                pass
+
+
+def main(args):
+    if not args or args in (["-h"], ["--help"]):
+        print(__doc__.strip())
+    elif args == ["show"]:
+        show()
+    elif len(args) == 2 and args[0] == "merge-approval" and args[1] in {"on", "off"}:
+        if _owner.registry_status() != "valid":
+            raise Refused("merge approval applies only to connected projects; connect it with factory/bin/install first")
+        enabled = args[1] == "on"
+        if not enabled and SESSION_MARKERS.intersection(os.environ):
+            raise Refused("turning merge approval off is the owner's decision; run it in a terminal outside Claude Code. "
+                          "Stop and ask the owner.")
+        with _owner.lock(), open_factory(_owner.FACTORY) as factory:
+            write_policy(factory, enabled)
+            show()
+    else:
+        raise BadInput(__doc__.strip())
+
+
+if __name__ == "__main__":
+    cli("policy", main)
